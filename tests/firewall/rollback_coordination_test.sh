@@ -85,7 +85,8 @@ fi
 kill -TERM "$hold" 2>/dev/null || true
 wait "$hold" 2>/dev/null || true
 # The mkdir fallback has no kernel cleanup, so the test clears what it created.
-rm -rf "$SANDBOX/agent/fw/watch/restore.lock" 2>/dev/null || true
+# Directory-guarded on purpose: the test must never model deleting a flock file.
+[ -d "$SANDBOX/agent/fw/watch/restore.lock" ] && rm -rf "$SANDBOX/agent/fw/watch/restore.lock" 2>/dev/null
 
 # ---- confirmation with nothing armed is not an error -------------------
 FW_WATCH_DIR=""

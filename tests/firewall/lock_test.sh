@@ -43,10 +43,12 @@ _fw_lock_release "$LK" "probe"
 
 # ---- a crashed holder must not block recovery --------------------------
 if command -v flock >/dev/null 2>&1; then
-    skip_test "a dead owner's lock is taken over" \
-        "flock is released by the kernel when the holder dies, so this state cannot exist"
-    skip_test "an expired lock is taken over" \
-        "flock has no expiry to exceed"
+    # Under flock the kernel releases a dead holder, so the fallback's
+    # fail-closed path cannot be reached here at all.
+    skip_test "a dead owner's lock is NOT taken over (fallback path)" \
+        "flock releases a dead holder in the kernel, so this state cannot exist on this path"
+    skip_test "age does not authorise a takeover (fallback path)" \
+        "no age rule exists any more: age never authorises touching a lock"
 else
     # A crashed holder leaves the directory behind. It is NOT taken over: the
     # fallback cannot prove death without a race, so it fails closed and the

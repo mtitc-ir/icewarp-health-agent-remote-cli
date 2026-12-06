@@ -5,6 +5,37 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (operator guidance and ownership classification)
+
+- **The lock failure message told operators to delete `active.lock`.** That is
+  right for the mkdir fallback and wrong for a flock target: unlinking the file
+  lets the next process lock a fresh inode while the current holder still holds
+  the old one, so both believe they own it. Diagnostics are now primitive-aware
+  - a regular file is named as the flock target and must never be deleted, while
+  the fallback directory is only ever removed with a `[ -d ]`-guarded command,
+  and only after its recorded pid is shown to be GONE. A suspended process
+  still exists, so the guidance says a quiet ps is not proof.
+- **Ownership is tri-state.** `_fw_lock_owner_state` reports ALIVE, DEAD or
+  UNKNOWN, all failing closed. UNKNOWN covers an empty owner line (which exists
+  for an instant between taking a flock and writing its metadata), a malformed
+  or unreadable record, a missing lock, and a host without `/proc`. It is never
+  reported as abandoned: an operator told "abandoned" deletes a lock that may
+  be live.
+- **The interactive rollback reports UNKNOWN as unknown.** It previously called
+  every unverifiable owner "abandoned"; it now distinguishes a live holder
+  (stand down, rc 3), a provably dead one, and an undeterminable one.
+- Obsolete descriptions of the removed takeover guard and rename logic are
+  corrected in the source comments, the generated watchdog, the tests and this
+  changelog.
+
+### Added
+
+- `tests/firewall/lock_ownership_test.sh` - 38 cases: ALIVE/DEAD/UNKNOWN
+  classification, the empty-record mid-write window classified UNKNOWN, a dead
+  fallback owner preserved rather than removed, a flock target surviving every
+  error and release path byte-identical, and guidance that never prints a
+  removal command for a regular file. The generated watchdog is exercised
+  through its own extracted lock functions.
 ### Fixed (takeover guard removed - a timeout is not proof of death)
 
 - **The takeover guard could be reclaimed from a live owner.** It recovered a

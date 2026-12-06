@@ -31,15 +31,19 @@ assert_true "the watchdog script was generated" \
     "$([ -f "$SRC" ] && echo y)"
 assert_ok "the generated script parses" "$(bash -n "$SRC" 2>/dev/null; echo $?)"
 
-# --------------------------------------------------- PID expansion regressions
-# A literal dollar here means every process renames onto the SAME takeover
-# path, so two restorers can collide instead of one standing down.
-# The takeover no longer renames anything: a rename could displace a lock a
-# winner had just recreated. Assert the serialised guard is what shipped.
+# --------------------------------------------------- the shipped lock contract
+# No stale-takeover machinery of ANY kind may ship: not the original rename,
+# not the guard that replaced it. The fallback fails closed, so the generated
+# script must contain the fail-closed vocabulary and nothing that removes
+# another execution's lock.
 assert_eq "no rename-based takeover survives in the generated script" \
     "$(grep -c '\.stale\.' "$SRC" 2>/dev/null)" "0"
-assert_true "the serialised takeover guard is present" \
-    "$(grep -c 'takeover' "$SRC" 2>/dev/null)"
+assert_eq "no takeover GUARD directory survives" \
+    "$(grep -c '\.takeover' "$SRC" 2>/dev/null)" "0"
+assert_true "the fail-closed policy is stated" \
+    "$(grep -c 'NO AUTOMATIC TAKEOVER' "$SRC" 2>/dev/null)"
+assert_true "ownership is reported as UNKNOWN when it cannot be established" \
+    "$(grep -c 'ownership UNKNOWN' "$SRC" 2>/dev/null)"
 assert_eq "no literal 'arm-$' token survives" \
     "$(grep -c 'arm-\$[^$]' "$SRC" 2>/dev/null)" "0"
 assert_eq "no literal '-\$' token in a release call" \
@@ -125,8 +129,8 @@ assert_true "the stale lock is preserved for the operator" \
     "$([ -d "$RACE_LOCK" ] && echo y)"
 assert_eq "its owner record is untouched" \
     "$(head -n 1 "$RACE_LOCK/owner")" "dead 999999 1700000000"
-assert_eq "all three contenders refused" \
-    "$(grep -l 'NOT taking it over' "$SANDBOX"/race-*.log 2>/dev/null | wc -l | tr -d ' ')" "3"
+assert_eq "all three contenders refused and classified the owner DEAD" \
+    "$(grep -li 'DEAD - not taking it over' "$SANDBOX"/race-*.log 2>/dev/null | wc -l | tr -d ' ')" "3"
 
 # The lock must still be the stale one, byte for byte: nobody may "recover" it.
 assert_true "the preserved lock is still the same directory" \

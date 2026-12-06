@@ -156,18 +156,26 @@ assert_true "the live watchdog's state survived the reap" \
 # ------------------------------- 12. stale active.id recovered, inode kept
 # A crashed run released its flock in the kernel but left its POINTER behind.
 # The pointer must not block the next claim, and the lock inode must survive.
-rm -rf "$ROOT/active.lock"
-printf 'dead-exec\n' > "$ROOT/active.id"
+# NOTE: the flock-shim cases above leave a REGULAR FILE behind, and a flock
+# target is never deleted - not even by a test. So this case runs in its own
+# agent root instead of clearing the shared one. That IS the production rule.
+OLD_AGENT="$AGENT_DIR"
+AGENT_DIR="$SANDBOX/claimbase"
+mkdir -p "$AGENT_DIR"
+CR="$(_fw_watch_root)"
+mkdir -p "$CR"
+printf 'dead-exec\n' > "$CR/active.id"
 _fw_watch_claim "fresh-exec" >/dev/null 2>&1
 _claimrc=$?
 assert_ok "a stale active.id does not block a new claim" "$_claimrc"
 assert_eq "the stale active.id was replaced" \
-    "$(cat "$ROOT/active.id" 2>/dev/null)" "fresh-exec"
+    "$(cat "$CR/active.id" 2>/dev/null)" "fresh-exec"
 assert_true "the lock itself still exists (inode preserved)" \
-    "$([ -e "$ROOT/active.lock" ] && echo y)"
+    "$([ -e "$CR/active.lock" ] && echo y)"
 assert_eq "the lock now names the new owner" \
-    "$(_fw_lock_owner "$ROOT/active.lock" | cut -d' ' -f1)" "arm-$$"
-_fw_lock_release "$ROOT/active.lock" "arm-$$"
+    "$(_fw_lock_owner "$CR/active.lock" | cut -d' ' -f1)" "arm-$$"
+_fw_lock_release "$CR/active.lock" "arm-$$"
+AGENT_DIR="$OLD_AGENT"
 
 sandbox_destroy
 suite_end

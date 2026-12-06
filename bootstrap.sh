@@ -6722,14 +6722,18 @@ _fw_lock_held_by_me() {
 #   two processes.
 #
 #   FALLBACK - mkdir, for a filesystem where flock is unavailable. mkdir is
-#   atomic too, but a crashed holder leaves the directory behind, so this
-#   path needs the stale-takeover logic and the short grace period below that
-#   covers the "directory exists, owner not yet written" window.
+#   atomic too, but a crashed holder leaves the DIRECTORY behind and there is
+#   no kernel to release it. This path therefore has NO automatic recovery:
+#   removing another process's lock safely needs an atomic "remove only if it
+#   is still the same owner", which the shell cannot express, and a timeout is
+#   not evidence of death. It fails closed and hands the decision to an
+#   operator, who is shown the primitive-specific procedure (see
+#   _fw_lock_recovery_hint).
 #
 # rc 0 acquired, 1 held by another live owner, 2 already held by THIS token.
 _fw_lock_acquire() {
-    # $3 is kept for call-site compatibility; the age bound no longer
-    # authorises taking a lock from a live owner (see below).
+    # $3 is accepted for call-site compatibility only. No age bound exists:
+    # age never authorises touching another execution's lock.
     local _lf="$1" _tok="$2" _max="${3:-900}" _try=0 _fd="" _empty=0
     local _own="" _otok="" _opid="" _ostart="" _now=0 _age=0 _pst=0
     [[ -n "${_lf}" && -n "${_tok}" ]] || return 1
@@ -6830,20 +6834,82 @@ _fw_lock_acquire() {
     return 1
 }
 
-# _fw_lock_owner_is_live <lockpath> - rc 0 when the recorded holder is alive.
+# _fw_lock_owner_state <lockpath> - tri-state classification of the holder.
 #
-# Used to tell "somebody is restoring right now" from "somebody DIED holding
-# this and nobody may take it over", which are different failures.
-_fw_lock_owner_is_live() {
-    local _lf="$1" _own="" _tok="" _pid="" _rest=""
-    [[ -e "${_lf}" ]] || return 1
+#   rc 0 / FW_LOCK_OWNER_STATE=ALIVE    the recorded pid is demonstrably present
+#   rc 1 / FW_LOCK_OWNER_STATE=DEAD     the recorded pid has been reaped
+#   rc 2 / FW_LOCK_OWNER_STATE=UNKNOWN  ownership cannot be established
+#
+# UNKNOWN is NOT dead, and must never be reported as an abandoned lock. It
+# covers the empty owner line that exists for an instant after a flock is
+# taken and before its metadata is written, a malformed or unreadable record,
+# a missing lock, and a host without /proc where liveness cannot be decided.
+# All three states fail closed; only the WORDING differs, so an operator is
+# never told that something is abandoned when nobody can prove it is.
+FW_LOCK_OWNER_STATE="UNKNOWN"
+_fw_lock_owner_state() {
+    local _lf="$1" _own="" _tok="" _pid="" _rest="" _pst=0
+    FW_LOCK_OWNER_STATE="UNKNOWN"
+    [[ -e "${_lf}" ]] || return 2
     _own="$(_fw_lock_owner "${_lf}")"
-    [[ -n "${_own}" ]] || return 1
+    [[ -n "${_own}" ]] || return 2
     read -r _tok _pid _rest <<< "${_own}"
-    [[ "${_pid}" =~ ^[0-9]+$ ]] || return 1
+    [[ -n "${_pid}" ]] || return 2
+    [[ "${_pid}" =~ ^[0-9]+$ ]] || return 2
     # _fw_pid_state reports a STATUS, not output: compare the status.
-    _fw_pid_state "${_pid}"
-    (( $? == 0 ))
+    _fw_pid_state "${_pid}"; _pst=$?
+    case "${_pst}" in
+        0) FW_LOCK_OWNER_STATE="ALIVE"; return 0 ;;
+        1) FW_LOCK_OWNER_STATE="DEAD";  return 1 ;;
+        *) FW_LOCK_OWNER_STATE="UNKNOWN"; return 2 ;;
+    esac
+}
+
+# _fw_lock_recovery_hint <lockpath> - tell the operator what they may SAFELY do.
+#
+# The two primitives need OPPOSITE advice, and giving one command for both was
+# a real defect: deleting the lock path is correct for the mkdir fallback and
+# catastrophic for a flock target, because unlinking the file lets the next
+# process lock a fresh inode while the current holder still holds the old one.
+# So this prints the primitive FIRST, and the only removal command it ever
+# prints is guarded by `[ -d ]` so it cannot touch a regular file.
+_fw_lock_recovery_hint() {
+    local _lf="$1" _own="" _tok="" _pid="" _rest=""
+    if [[ -d "${_lf}" ]]; then
+        add_output_line "[INFO] ${_lf} is a DIRECTORY: the mkdir fallback, used only where"
+        add_output_line "[INFO] util-linux flock is missing."
+        _own="$(_fw_lock_owner "${_lf}")"
+        if [[ -z "${_own}" ]]; then
+            add_output_line "[INFO] It has NO owner record. That is the instant between taking"
+            add_output_line "[INFO] the lock and recording who holds it, so it may be live."
+            add_output_line "[INFO] Do NOT remove it; re-check in a moment."
+        else
+            _tok=""; _pid=""; _rest=""
+            read -r _tok _pid _rest <<< "${_own}"
+            add_output_line "[INFO] Owner record: ${_own}"
+            add_output_line "[INFO] A missing process is the ONLY safe evidence. A SUSPENDED"
+            add_output_line "[INFO] process still exists (state T) and may still hold the lock,"
+            add_output_line "[INFO] so a quiet ps is not proof. Check the pid itself:"
+            add_output_line "[INFO]   ps -o pid,stat,cmd -p ${_pid}"
+            add_output_line "[INFO] If, and only if, that prints nothing AND the command is not"
+            add_output_line "[INFO] this agent, remove THAT DIRECTORY. The [ -d ] guard makes"
+            add_output_line "[INFO] the command a no-op if the path is not a directory:"
+            add_output_line "[INFO]   [ -d '${_lf}' ] && rm -rf '${_lf}'"
+        fi
+        return 0
+    fi
+    if [[ -e "${_lf}" ]]; then
+        add_output_line "[INFO] ${_lf} is a REGULAR FILE: the flock target used on Rocky Linux 9."
+        add_output_line "[INFO] NEVER delete it. The kernel releases the lock when the holder"
+        add_output_line "[INFO] exits, so a surviving file is NOT evidence of a stuck run, and"
+        add_output_line "[INFO] unlinking it would let another process lock a DIFFERENT inode"
+        add_output_line "[INFO] at the same path - two holders, no exclusion."
+        add_output_line "[INFO] If this seems stuck, inspect the owning process; do not touch"
+        add_output_line "[INFO] the file."
+        return 0
+    fi
+    add_output_line "[INFO] No lock file or directory is present at ${_lf}."
+    return 0
 }
 
 # _fw_lock_release <lockpath> <token> - release ONLY what this shell acquired.
@@ -6969,8 +7035,7 @@ _fw_watch_arm() {
             add_output_line "[INFO] A lock is NEVER removed automatically: a suspended owner"
             add_output_line "[INFO] looks exactly like a dead one, and taking its lock would"
             add_output_line "[INFO] let two runs reload the firewall at once."
-            add_output_line "[INFO] Confirm with ps that no run is active, then remove BY HAND:"
-            add_output_line "[INFO]   rm -rf ${_root}/active.lock"
+            _fw_lock_recovery_hint "${_root}/active.lock"
             return 1
             ;;
     esac
@@ -7049,6 +7114,37 @@ lock_owner() {
     return 0
 }
 
+# lock_hint - what the operator may SAFELY do, decided by the PRIMITIVE.
+#
+# The two need OPPOSITE advice. A flock target must never be unlinked: the
+# kernel releases it, and unlinking lets another process lock a fresh inode
+# at the same path. The fallback DIRECTORY may be removed, but only after the
+# recorded owner is shown to be gone - a suspended process still exists.
+lock_hint() {
+    local _o="" _op=""
+    if [ -d "${lock}" ]; then
+        _o="$(lock_owner)"; _op=""
+        [ -n "${_o}" ] && set -- ${_o} && _op="${2:-}"
+        if [ -z "${_o}" ]; then
+            log "  ${lock} is a DIRECTORY with NO owner record - it may be mid-acquire."
+            log "  Do NOT remove it; re-check in a moment."
+        else
+            log "  ${lock} is a DIRECTORY (mkdir fallback). Owner record: ${_o}"
+            log "  A SUSPENDED process still exists (state T), so a quiet ps proves nothing:"
+            log "    ps -o pid,stat,cmd -p ${_op}"
+            log "  Only if that prints NOTHING remove THAT DIRECTORY. The [ -d ] guard"
+            log "  keeps the command from ever touching a file at the same path:"
+            log "    [ -d '${lock}' ] && rm -rf '${lock}'"
+        fi
+    elif [ -e "${lock}" ]; then
+        log "  ${lock} is a REGULAR FILE (flock target): NEVER delete it."
+        log "  The kernel releases it when the holder exits, and unlinking it would let"
+        log "  another process lock a DIFFERENT inode - two holders, no exclusion."
+    else
+        log "  no lock file or directory is present at ${lock}"
+    fi
+}
+
 # EXCLUSION IS THE KERNEL'S JOB. flock(1) on a persistent lock FILE is
 # atomic across processes and is released when the holder dies for any
 # reason, so there is no stale-lock case to recover from and no window
@@ -7100,8 +7196,8 @@ lock_acquire() {
                 tries=$((tries + 1))
                 continue
             fi
-            log "rollback lock exists with no owner recorded - refusing to take it over"
-            log "  clear it by hand only after confirming nothing holds it: ${lock}"
+            log "rollback lock ownership UNKNOWN: no owner recorded - refusing to take it over"
+            lock_hint
             return 1
         fi
         # ---- NO AUTOMATIC TAKEOVER IN THE FALLBACK ----------------------
@@ -7115,22 +7211,25 @@ lock_acquire() {
         #
         # So this refuses. flock, which is what Rocky 9 provides, has none of
         # this: the kernel releases a dead holder itself.
+        # TRI-STATE, all failing closed: only the WORDING changes, so nobody is
+        # told a lock is abandoned when its owner may simply have been suspended.
+        pst=2
         if [ -d "/proc" ]; then
-            if [ -d "/proc/${opid}" ]; then
-                log "rollback lock held by live pid ${opid} - standing down"
-            else
-                log "rollback lock is stale (owner pid ${opid} is gone) - NOT taking it over"
-                log "  clear it by hand only after confirming nothing holds it: ${lock}"
-            fi
-        else
-            log "rollback lock held by pid ${opid} and /proc is unavailable - standing down"
+            if [ -d "/proc/${opid}" ]; then pst=0; else pst=1; fi
         fi
+        case "${pst}" in
+            0) log "rollback lock held by LIVE pid ${opid} - standing down" ;;
+            1) log "rollback lock owner pid ${opid} is DEAD - not taking it over"
+               lock_hint ;;
+            *) log "rollback lock ownership UNKNOWN (pid ${opid}, /proc unavailable)"
+               lock_hint ;;
+        esac
         return 1
     done
     # The lock directory existed through the whole grace period and never
-    # produced an owner: fail closed.
-    log "rollback lock exists with no owner recorded - refusing to take it over"
-    log "  clear it by hand only after confirming nothing holds it: ${lock}"
+    # produced an owner: fail closed, and say WHY without guessing.
+    log "rollback lock ownership UNKNOWN: no owner recorded - refusing to take it over"
+    lock_hint
     return 1
 }
 
@@ -8162,8 +8261,7 @@ _fw_watch_claim() {
             add_output_line "[INFO] A lock is NEVER removed automatically: a suspended owner"
             add_output_line "[INFO] looks exactly like a dead one, and taking its lock would"
             add_output_line "[INFO] let two runs reload the firewall at once."
-            add_output_line "[INFO] Confirm with ps that no run is active, then remove BY HAND:"
-            add_output_line "[INFO]   rm -rf ${_root}/active.lock"
+            _fw_lock_recovery_hint "${_root}/active.lock"
             # Do NOT touch active.id: it belongs to the execution that really
             # owns the slot, and this process does not.
             return 1
@@ -8248,7 +8346,7 @@ _fw_watch_await_restore() {
 #   3  the watchdog holds the lock: this process stands down, by design
 #   1  this process tried and the restore was partial or failed
 _fw_rollback() {
-    local _snap="$1" _dir="" _lock="" _tok="" _lrc=0 _rc=0
+    local _snap="$1" _dir="" _lock="" _tok="" _lrc=0 _rc=0 _ost=0
     FW_ROLLBACK_BY=""
 
     _dir="$(_fw_watch_dir)"
@@ -8283,12 +8381,26 @@ _fw_rollback() {
             # must stand down (rc 3); an ABANDONED lock means nobody can
             # restore, which is a different failure and must not be dressed
             # up as "the watchdog is handling it".
-            if _fw_lock_owner_is_live "${_lock}"; then
-                FW_ROLLBACK_BY="watchdog"
-                return 3
-            fi
-            FW_ROLLBACK_BY="blocked (abandoned rollback lock)"
-            return 1
+            _fw_lock_owner_state "${_lock}"; _ost=$?
+            case "${_ost}" in
+                0)
+                    # ALIVE: somebody is restoring right now. Stand down.
+                    FW_ROLLBACK_BY="watchdog"
+                    return 3
+                    ;;
+                1)
+                    # DEAD: provably reaped. Nobody can be restoring, and the
+                    # fallback will not take it over, so say exactly that.
+                    FW_ROLLBACK_BY="blocked (abandoned rollback lock)"
+                    return 1
+                    ;;
+                *)
+                    # UNKNOWN is not DEAD: an empty or unreadable record may be
+                    # a holder that has not finished writing it.
+                    FW_ROLLBACK_BY="blocked (rollback lock ownership cannot be determined)"
+                    return 1
+                    ;;
+            esac
             ;;
     esac
 }
