@@ -6703,6 +6703,8 @@ _fw_lock_held_by_me() {
 #
 # rc 0 acquired, 1 held by another live owner, 2 already held by THIS token.
 _fw_lock_acquire() {
+    # $3 is kept for call-site compatibility; the age bound no longer
+    # authorises taking a lock from a live owner (see below).
     local _lf="$1" _tok="$2" _max="${3:-900}" _try=0 _fd="" _empty=0
     local _own="" _otok="" _opid="" _ostart="" _now=0 _age=0
     [[ -n "${_lf}" && -n "${_tok}" ]] || return 1
@@ -6776,19 +6778,44 @@ _fw_lock_acquire() {
             fi
         fi
 
+        # A LIVE owner is never displaced, however old its metadata looks.
+        # The age bound deliberately does NOT authorise a takeover: a clock
+        # step or a long-held lock would otherwise hand a healthy restorer's
+        # lock to a second process. Fail closed and let the operator decide.
         if [[ -n "${_opid}" ]] && [[ "${_opid}" =~ ^[0-9]+$ ]] \
-           && kill -0 "${_opid}" 2>/dev/null && (( _age < _max )); then
+           && kill -0 "${_opid}" 2>/dev/null; then
             return 1
         fi
 
-        # Stale directory: ONE process must win the takeover. The rename is
-        # atomic, so only the winner may continue to mkdir; a loser that also
-        # mkdir-ed would give two holders of the same lock. The suffix carries
-        # THIS pid - a shared literal name let two processes collide on it.
-        if mv "${_lf}" "${_lf}.stale.$$" 2>/dev/null; then
-            rm -rf "${_lf}.stale.$$" 2>/dev/null || true
+        # ---- STALE TAKEOVER, SERIALISED ---------------------------------
+        # Renaming the directory aside is NOT safe here: a second process
+        # that already judged the old owner dead would rename away the lock
+        # a winner had just recreated, and two restorers would follow.
+        # A short-lived guard directory makes "re-check then remove" atomic,
+        # and nothing is ever renamed, so a live lock cannot be displaced.
+        _guard="${_lf}.takeover"
+        if mkdir "${_guard}" 2>/dev/null; then
+            _own="$(_fw_lock_owner "${_lf}")"
+            _otok=""; _opid=""; _ostart=""
+            [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
+            if [[ -z "${_otok}" ]]; then
+                :   # anonymous: a holder may be mid-acquire, never remove
+            elif [[ "${_opid}" =~ ^[0-9]+$ ]] && kill -0 "${_opid}" 2>/dev/null; then
+                :   # a live holder: never remove
+            else
+                rm -rf "${_lf}" 2>/dev/null
+            fi
+            rm -rf "${_guard}" 2>/dev/null
         else
-            sleep 0.1 2>/dev/null || sleep 1
+            # Another process is performing the takeover; wait for it.
+            local _gtry=0
+            while [[ -e "${_guard}" ]] && (( _gtry < 50 )); do
+                sleep 0.1 2>/dev/null || sleep 1
+                _gtry=$(( _gtry + 1 ))
+            done
+            # The guard is held for microseconds, so one that outlives the
+            # wait was left by a crash: clear it so recovery can continue.
+            [[ -e "${_guard}" ]] && rm -rf "${_guard}" 2>/dev/null
         fi
         _try=$(( _try + 1 ))
     done
@@ -7059,14 +7086,32 @@ lock_acquire() {
         fi
         # Only the winner of the atomic rename may retry mkdir: a loser that
         # also acquired would put two restorers on one table.
-        # The suffix carries THIS pid: a shared literal name let two
-        # processes rename onto the same path and collide.
-        if mv "${lock}" "${lock}.stale.$" 2>/dev/null; then
-            log "took over a stale rollback lock (token=[${otok}] pid=[${opid}] age=${age}s)"
-            rm -rf "${lock}.stale.$" 2>/dev/null || true
+        # ---- STALE TAKEOVER, SERIALISED ---------------------------------
+        # Renaming the directory aside is NOT safe: a second process that
+        # already judged the old owner dead would rename away the lock a
+        # winner had just recreated, and TWO restorers would follow. A
+        # short-lived guard directory makes "re-check then remove" atomic,
+        # and nothing is ever renamed, so a live lock cannot be displaced.
+        guard="${lock}.takeover"
+        if mkdir "${guard}" 2>/dev/null; then
+            own="$(lock_owner)"; otok=""; opid=""; ostart=""
+            [ -n "${own}" ] && set -- ${own} && { otok="$1"; opid="${2:-}"; ostart="${3:-}"; }
+            if [ -z "${otok}" ]; then
+                :   # anonymous: a holder may be mid-acquire, never remove
+            elif [ -n "${opid}" ] && kill -0 "${opid}" 2>/dev/null; then
+                :   # a live holder: never remove
+            else
+                log "taking over a stale rollback lock (token=[${otok}] pid=[${opid}])"
+                rm -rf "${lock}" 2>/dev/null
+            fi
+            rm -rf "${guard}" 2>/dev/null
         else
-            log "lost the stale-lock takeover race - retrying"
-            sleep 0.1 2>/dev/null || sleep 1
+            gtry=0
+            while [ -e "${guard}" ] && [ "${gtry}" -lt 50 ]; do
+                sleep 0.1 2>/dev/null || sleep 1
+                gtry=$((gtry + 1))
+            done
+            [ -e "${guard}" ] && rm -rf "${guard}" 2>/dev/null
         fi
         tries=$((tries + 1))
     done
@@ -7083,17 +7128,38 @@ lock_release() {
         LOCK_FD=""
         return 0
     fi
-    # Only a mkdir DIRECTORY may be removed here. A regular file is a flock
-    # target: unlinking it would let the next process lock a fresh inode.
-    [ -d "${lock}" ] || return 0
+    # ---- nothing on disk: nothing to release, and that is not an error ---
+    [ -e "${lock}" ] || return 0
+
+    # ---- a REGULAR FILE is a flock target we do not hold -----------------
+    # It is never unlinked (that would let the next process lock a fresh
+    # inode), and the attempt is REPORTED as not-ours rather than silently
+    # reported as success.
+    [ -d "${lock}" ] || return 1
+
     own="$(lock_owner)"
     [ -n "${own}" ] && set -- ${own} && otok="$1"
+    # Held with no identity recorded: not ours, so it is left untouched.
     [ -n "${otok}" ] || return 1
-    [ "${otok}" = "${token}" ] && rm -rf "${lock}" 2>/dev/null
-    return 0
+    if [ "${otok}" = "${token}" ]; then
+        rm -rf "${lock}" 2>/dev/null
+        return 0
+    fi
+    # Held by ANOTHER execution: never removed, and never reported as done.
+    return 1
 }
 
-finish() { : > "${state}/ended" 2>/dev/null; lock_release; }
+# finish - mark this execution concluded and drop OUR lock.
+#
+# The release status is REPORTED, never propagated: every caller does
+# "finish; exit N" with an explicit N, and a lock that could not be released
+# must not turn a completed rollback into a failure - nor hide a failed one.
+# The reason is logged so a lock left behind stays diagnosable.
+finish() {
+    : > "${state}/ended" 2>/dev/null
+    lock_release || log "note: the rollback lock was not released by this process"
+    return 0
+}
 
 restore_rules() {
     local rc=0 tool f t line n=0

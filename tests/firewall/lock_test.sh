@@ -54,11 +54,14 @@ else
     assert_ok "a dead owner's lock is taken over" "$?"
     _fw_lock_release "$LK" "mine"
 
+    # Age alone must NOT authorise a takeover: the owner here is ALIVE, so
+    # the lock is respected however old its metadata looks. Fail closed.
     mkdir -p "$LK"
     printf 'old %s 1\n' "$$" > "$LK/owner"
     _fw_lock_acquire "$LK" "mine" 60
-    assert_ok "an expired lock is taken over" "$?"
-    _fw_lock_release "$LK" "mine"
+    assert_eq "a LIVE owner is not displaced by old metadata" "$?" "1"
+    assert_true "its lock directory is left in place" "$([ -d "$LK" ] && echo y)"
+    _fw_lock_release "$LK" "old"
 fi
 
 # ---- REAL CONCURRENCY: two processes, one lock -------------------------

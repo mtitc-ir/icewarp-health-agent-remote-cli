@@ -5,6 +5,47 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (follow-up review - watchdog lock release and stale takeover)
+
+- **The generated watchdog still carried a literal `.stale.# Changelog - IceWarp Health Agent
+
+All notable changes to this project are documented here.
+Format based on [Keep a Changelog](https://keepachangelog.com/).
+
+.** The first fix
+  corrected the TUI lock but missed the copy inside the heredoc, because a
+  replacement string in the editing tool collapsed `$` to `# Changelog - IceWarp Health Agent
+
+All notable changes to this project are documented here.
+Format based on [Keep a Changelog](https://keepachangelog.com/).
+
+. Both remaining
+  occurrences are corrected, and a new suite now asserts against the
+  **generated** script rather than the source it came from.
+- **The watchdog reported a foreign lock as released.** Its `lock_release`
+  returned 0 when the lock directory belonged to another token, so a caller
+  could not tell "released" from "not mine". It now returns non-zero, never
+  touches another execution's lock, and still returns 0 when nothing is held.
+  `finish()` reports a failed release in the log but never propagates it, so a
+  rollback outcome cannot be turned into a failure by a lock detail.
+- **A stale-lock takeover could displace a live lock.** Renaming the lock
+  directory aside is not safe: a process that had already judged the old owner
+  dead would rename away the lock a winner had just recreated, and TWO
+  restorers followed. Reproduced with three concurrent processes. Removal is
+  now serialised through a short-lived `<lock>.takeover` guard directory, and
+  nothing is renamed, so a live lock cannot be displaced. Age no longer
+  authorises a takeover at all: only a dead or unparseable owner is stale.
+
+### Added
+
+- `tests/firewall/watchdog_script_test.sh` - 22 cases against the **generated**
+  watchdog: PID-expansion regressions, the extracted lock helpers, owner and
+  non-owner release, missing lock, regular-file flock target, and a three-
+  process concurrent stale takeover.
+- `tests/firewall/flock_linux_test.sh` - 7 cases that prove kernel-level flock
+  exclusion (acquire, refuse, metadata intact, release, inode stability,
+  kill-releases, re-entry). It SKIPS with a stated reason where util-linux
+  flock is absent, so a shim-only run is never mistaken for kernel proof.
 ### Fixed (lock lifecycle - re-entrant acquisition and persistent lock inodes)
 
 - **A healthy run could reject itself as "Another Configure CSF run is still

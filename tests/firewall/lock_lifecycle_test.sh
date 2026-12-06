@@ -69,16 +69,19 @@ _fw_lock_acquire "$LK" "exec-C" 900
 _denyrc=$?
 sandbox_flock_unshim
 assert_eq "a refused acquisition reports the lock as held" "$_denyrc" "1"
-assert_eq "a failed acquisition did NOT truncate the owner line" \
-    "$(head -n 1 "$LK")" "holder 999999 $(date +%s | cut -c1-0)$(head -n 1 "$LK" | cut -d' ' -f3)"
-
-# the same, stated the way that actually fails if the open truncates
+# A FIXED sentinel, not a value read back from the file: comparing the file
+# with itself would pass even if the open truncated it. The third field is a
+# constant so the expectation is independent of the clock.
 printf 'holder 999999 1700000000\n' > "$LK"
 sandbox_flock_shim always-deny
 _fw_lock_acquire "$LK" "exec-D" 900 >/dev/null 2>&1
 sandbox_flock_unshim
-assert_eq "the owner line survives byte-for-byte" \
+assert_eq "a refused acquisition leaves the owner line intact" \
     "$(cat "$LK")" "holder 999999 1700000000"
+
+# and the holder is still identifiable by the same reader the code uses
+assert_eq "the holder is still reported by _fw_lock_owner" \
+    "$(_fw_lock_owner "$LK")" "holder 999999 1700000000"
 
 # --------------------------------------- 6. an EMPTY lock file is NOT free
 : > "$LK"

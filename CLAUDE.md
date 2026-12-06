@@ -385,13 +385,27 @@ transaction. The rules below are invariants, not preferences.
   "another execution". Re-entry is now answered from an in-process registry
   BEFORE any file is opened, the identity is written only after the kernel
   grant, and an EMPTY owner line means "held, identity unknown" - never "free".
-- **`active.lock` and `restore.lock` are PERSISTENT and are never unlinked.**
-  Not by cleanup, not when empty, and not to resolve contention: unlinking a
-  flock target lets a second process lock a fresh inode while the first still
-  holds the old one. `_fw_lock_release` removes only a mkdir DIRECTORY, only for
-  its own token. `latest` is a pointer, overwritten per arm and never deleted;
-  it carries no decision weight. Reaping removes a live watchdog's state or a
-  snapshot it still references under no circumstances.
+- **Two lock kinds, and only one of them is ever removed.**
+  | primitive | `active.lock` / `restore.lock` is | released by | ever unlinked? |
+  |---|---|---|---|
+  | `flock` (Rocky 9 default) | a regular FILE | closing the descriptor | **never** |
+  | `mkdir` fallback | a DIRECTORY | the owner removing its own directory | only by its owner |
+
+  Unlinking a flock target lets a second process lock a fresh inode while the
+  first still holds the old one, so a regular-file lock is **never** removed -
+  not by cleanup, not when empty, and not to resolve contention. `_fw_lock_release`
+  and the watchdog's `lock_release` remove a DIRECTORY only, only when the owner
+  line names their own token, and report failure (not success) otherwise.
+- **A LIVE owner is never displaced.** Age does not authorise a takeover: a
+  clock step or a long-held lock must not hand a healthy restorer's lock to a
+  second process. Only a dead or unparseable owner is stale. Stale removal is
+  serialised through a short-lived `<lock>.takeover` guard directory, so two
+  processes cannot both remove it and then both acquire.
+- **Pointers are never deleted.** `active.id` is written when the slot is
+  claimed and replaced by the next claim; a FAILING claim does not touch it.
+  `latest` is overwritten on every arm. Both are operator pointers and carry no
+  decision weight. Reaping never removes a live watchdog's state directory or a
+  snapshot an unfinished execution still references.
 - **Verification walks the chain.** `_fw_input_verdict` evaluates one packet -
   proto=tcp, dport, source, state=NEW - in rule order, following user chains and
   the chain policy, so an earlier `DROP`, a `REJECT`, or a jump into a dropping
