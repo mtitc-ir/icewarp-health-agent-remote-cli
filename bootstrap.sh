@@ -6606,10 +6606,6 @@ _fw_verify_access() {
 #   so an operator can always see which execution last armed a watchdog. It
 #   carries no decision weight.
 #
-#   OLD COMMENT FOLLOWS
-#   configure attempts) and "latest" (a pointer for the operator, never read by
-#   a decision).
-#
 # CONTRACT
 #   * armed BEFORE the firewall is touched, from a snapshot that already exists
 #   * restores only if no explicit confirmation arrives within the timeout
@@ -6689,11 +6685,18 @@ fi
 # is alive, resumes, and would then run a critical section another process
 # had already claimed.
 _fw_pid_state() {
-    local _p="$1"
-    [[ "${_p}" =~ ^[0-9]+$ ]] || return 2
+    local _p="$1" _pr="${FW_PROC_ROOT:-/proc}"
+    # A pid that is not a plain positive decimal NAMES NO PROCESS. "not-a-pid"
+    # and "0" must be undecidable, never dead: /proc/<garbage> is absent for
+    # exactly the same reason a typo is absent, so testing it would turn a
+    # malformed owner record into a "provably dead" one.
+    [[ "${_p}" =~ ^[1-9][0-9]*$ ]] || return 2
     (( _p > 1 )) || return 2
-    if [[ -d /proc ]]; then
-        [[ -d "/proc/${_p}" ]] && return 0
+    # FW_PROC_ROOT is a TEST SEAM only: it is /proc everywhere, and the suite
+    # points it at a missing path to prove that a host without /proc yields
+    # UNKNOWN instead of DEAD. Never set it on a server.
+    if [[ -d "${_pr}" ]]; then
+        [[ -d "${_pr}/${_p}" ]] && return 0
         return 1
     fi
     kill -0 "${_p}" 2>/dev/null && return 0
@@ -6847,15 +6850,29 @@ _fw_lock_acquire() {
 # All three states fail closed; only the WORDING differs, so an operator is
 # never told that something is abandoned when nobody can prove it is.
 FW_LOCK_OWNER_STATE="UNKNOWN"
+FW_LOCK_OWNER_PID=""
+FW_LOCK_OWNER_RECORD=""
 _fw_lock_owner_state() {
     local _lf="$1" _own="" _tok="" _pid="" _rest="" _pst=0
     FW_LOCK_OWNER_STATE="UNKNOWN"
+    FW_LOCK_OWNER_PID=""
+    FW_LOCK_OWNER_RECORD=""
     [[ -e "${_lf}" ]] || return 2
     _own="$(_fw_lock_owner "${_lf}")"
+    # The raw record is published so a caller can SHOW the operator what was
+    # classified, instead of classifying and then printing something else.
+    FW_LOCK_OWNER_RECORD="${_own}"
     [[ -n "${_own}" ]] || return 2
     read -r _tok _pid _rest <<< "${_own}"
-    [[ -n "${_pid}" ]] || return 2
-    [[ "${_pid}" =~ ^[0-9]+$ ]] || return 2
+    [[ -n "${_tok}" ]] || return 2
+    # A PID THAT IS NOT A PLAIN POSITIVE DECIMAL IS UNKNOWN, NEVER DEAD. It is
+    # the whole difference between "the kernel reaped this process" and "this
+    # text is not a pid": /proc/not-a-pid does not exist for the second reason,
+    # and reading that absence as death is how a malformed record would be
+    # turned into a removal command.
+    [[ "${_pid}" =~ ^[1-9][0-9]*$ ]] || return 2
+    (( _pid > 1 )) || return 2
+    FW_LOCK_OWNER_PID="${_pid}"
     # _fw_pid_state reports a STATUS, not output: compare the status.
     _fw_pid_state "${_pid}"; _pst=$?
     case "${_pst}" in
@@ -6867,45 +6884,68 @@ _fw_lock_owner_state() {
 
 # _fw_lock_recovery_hint <lockpath> - tell the operator what they may SAFELY do.
 #
-# The two primitives need OPPOSITE advice, and giving one command for both was
-# a real defect: deleting the lock path is correct for the mkdir fallback and
-# catastrophic for a flock target, because unlinking the file lets the next
-# process lock a fresh inode while the current holder still holds the old one.
-# So this prints the primitive FIRST, and the only removal command it ever
-# prints is guarded by `[ -d ]` so it cannot touch a regular file.
+# Two decisions, in this order, and BOTH must pass before a removal command is
+# printed:
+#
+#   1. WHICH PRIMITIVE. The advice is opposite, and giving one command for both
+#      was a real defect: deleting the lock path is correct for the mkdir
+#      fallback and catastrophic for a flock target, because unlinking the file
+#      lets the next process lock a fresh inode while the current holder still
+#      holds the old one.
+#   2. WHICH OWNERSHIP. Only a demonstrably DEAD owner may be removed. ALIVE
+#      (including a SIGSTOPped process) and UNKNOWN both print NO removal
+#      command at all - printing one from a non-empty owner record was the
+#      second defect, because "partial-token" is not a process and a malformed
+#      pid is absent from /proc for the wrong reason.
+#
+# So the classification comes from _fw_lock_owner_state, the same helper the
+# acquire path and the rollback path use, and the only removal command this
+# function can emit is the DEAD branch's `[ -d ]`-guarded one.
 _fw_lock_recovery_hint() {
-    local _lf="$1" _own="" _tok="" _pid="" _rest=""
+    local _lf="$1" _st=0
     if [[ -d "${_lf}" ]]; then
-        add_output_line "[INFO] ${_lf} is a DIRECTORY: the mkdir fallback, used only where"
-        add_output_line "[INFO] util-linux flock is missing."
-        _own="$(_fw_lock_owner "${_lf}")"
-        if [[ -z "${_own}" ]]; then
-            add_output_line "[INFO] It has NO owner record. That is the instant between taking"
-            add_output_line "[INFO] the lock and recording who holds it, so it may be live."
-            add_output_line "[INFO] Do NOT remove it; re-check in a moment."
+        add_output_line "[INFO] ${_lf} is a DIRECTORY: the mkdir fallback."
+        add_output_line "[INFO] Used only where util-linux flock is missing."
+        _fw_lock_owner_state "${_lf}"; _st=$?
+        if [[ -n "${FW_LOCK_OWNER_RECORD}" ]]; then
+            add_output_line "[INFO] Owner record: ${FW_LOCK_OWNER_RECORD}"
         else
-            _tok=""; _pid=""; _rest=""
-            read -r _tok _pid _rest <<< "${_own}"
-            add_output_line "[INFO] Owner record: ${_own}"
-            add_output_line "[INFO] A missing process is the ONLY safe evidence. A SUSPENDED"
-            add_output_line "[INFO] process still exists (state T) and may still hold the lock,"
-            add_output_line "[INFO] so a quiet ps is not proof. Check the pid itself:"
-            add_output_line "[INFO]   ps -o pid,stat,cmd -p ${_pid}"
-            add_output_line "[INFO] If, and only if, that prints nothing AND the command is not"
-            add_output_line "[INFO] this agent, remove THAT DIRECTORY. The [ -d ] guard makes"
-            add_output_line "[INFO] the command a no-op if the path is not a directory:"
-            add_output_line "[INFO]   [ -d '${_lf}' ] && rm -rf '${_lf}'"
+            add_output_line "[INFO] Owner record is missing or empty."
         fi
+        case "${_st}" in
+            0)
+                add_output_line "[INFO] Owner pid ${FW_LOCK_OWNER_PID} is ALIVE: the lock is still held, so do NOT remove it."
+                add_output_line "[INFO] A suspended process still exists (state T) and may resume, so a quiet ps"
+                add_output_line "[INFO] is no proof of death. Wait for it to finish, or stop it deliberately."
+                add_output_line "[INFO]   ps -o pid,stat,cmd -p ${FW_LOCK_OWNER_PID}"
+                ;;
+            1)
+                add_output_line "[INFO] Owner pid ${FW_LOCK_OWNER_PID} is DEAD: /proc/${FW_LOCK_OWNER_PID} is absent, so the kernel"
+                add_output_line "[INFO] reaped it and it cannot still hold the lock."
+                add_output_line "[INFO] Confirm with (it must print nothing):"
+                add_output_line "[INFO]   ps -o pid,stat,cmd -p ${FW_LOCK_OWNER_PID}"
+                add_output_line "[INFO] Then remove THAT DIRECTORY. The [ -d ] guard makes this a no-op if the"
+                add_output_line "[INFO] path is not a directory:"
+                add_output_line "[INFO]   [ -d '${_lf}' ] && rm -rf '${_lf}'"
+                ;;
+            *)
+                add_output_line "[INFO] Ownership is UNKNOWN: the record does not name a process that can be checked."
+                add_output_line "[INFO] UNKNOWN is NOT dead: an empty record also exists for an instant between"
+                add_output_line "[INFO] taking the lock and recording its owner, and a malformed one names no"
+                add_output_line "[INFO] process at all. Removing it would be a guess that can give the lock to two"
+                add_output_line "[INFO] processes at once."
+                add_output_line "[INFO] Do NOT remove it. Re-check in a moment; if it persists, inspect the command"
+                add_output_line "[INFO] by hand before doing anything."
+                ;;
+        esac
         return 0
     fi
     if [[ -e "${_lf}" ]]; then
         add_output_line "[INFO] ${_lf} is a REGULAR FILE: the flock target used on Rocky Linux 9."
-        add_output_line "[INFO] NEVER delete it. The kernel releases the lock when the holder"
-        add_output_line "[INFO] exits, so a surviving file is NOT evidence of a stuck run, and"
-        add_output_line "[INFO] unlinking it would let another process lock a DIFFERENT inode"
-        add_output_line "[INFO] at the same path - two holders, no exclusion."
-        add_output_line "[INFO] If this seems stuck, inspect the owning process; do not touch"
-        add_output_line "[INFO] the file."
+        add_output_line "[INFO] NEVER delete it. The kernel releases the lock when the holder exits, so a"
+        add_output_line "[INFO] surviving file is NOT evidence of a stuck run, and unlinking it would let"
+        add_output_line "[INFO] another process lock a DIFFERENT inode at the same path - two holders."
+        add_output_line "[INFO] If this seems stuck, inspect the owning process; do not touch the file."
         return 0
     fi
     add_output_line "[INFO] No lock file or directory is present at ${_lf}."
@@ -7030,11 +7070,9 @@ _fw_watch_arm() {
         0|2) : ;;
         *)
             add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
-            add_output_line "[INFO]   $(_fw_lock_owner "${_root}/active.lock")"
             [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
-            add_output_line "[INFO] A lock is NEVER removed automatically: a suspended owner"
-            add_output_line "[INFO] looks exactly like a dead one, and taking its lock would"
-            add_output_line "[INFO] let two runs reload the firewall at once."
+            add_output_line "[INFO] No lock is ever removed automatically: what you may do"
+            add_output_line "[INFO] is decided by the primitive and by the owner's state."
             _fw_lock_recovery_hint "${_root}/active.lock"
             return 1
             ;;
@@ -7114,34 +7152,99 @@ lock_owner() {
     return 0
 }
 
-# lock_hint - what the operator may SAFELY do, decided by the PRIMITIVE.
+# pid_state <pid> - 0 alive, 1 DEFINITELY dead, 2 cannot be decided.
 #
-# The two need OPPOSITE advice. A flock target must never be unlinked: the
-# kernel releases it, and unlinking lets another process lock a fresh inode
-# at the same path. The fallback DIRECTORY may be removed, but only after the
-# recorded owner is shown to be gone - a suspended process still exists.
+# Mirrors the main implementation exactly. A pid that is not a plain positive
+# decimal NAMES NO PROCESS: "not-a-pid" must be undecidable, never dead, even
+# though /proc/not-a-pid is absent for exactly the same reason a typo is.
+pid_state() {
+    local _p="$1" _pr="${FW_PROC_ROOT:-/proc}"
+    case "${_p}" in ''|*[!0-9]*) return 2 ;; esac
+    case "${_p}" in 0*) return 2 ;; esac
+    [ "${_p}" -gt 1 ] 2>/dev/null || return 2
+    # FW_PROC_ROOT is a TEST SEAM and is /proc everywhere else.
+    if [ -d "${_pr}" ]; then
+        [ -d "${_pr}/${_p}" ] && return 0
+        return 1
+    fi
+    kill -0 "${_p}" 2>/dev/null && return 0
+    return 2
+}
+
+# lock_owner_state - ALIVE / DEAD / UNKNOWN for the recorded owner, classified
+# exactly as the main implementation does it. Sets OWNER_STATE, OWNER_PID and
+# OWNER_RECORD. UNKNOWN is NEVER dead: an empty record is the instant between
+# taking the lock and writing its owner, and a malformed pid names no process.
+OWNER_STATE="UNKNOWN"; OWNER_PID=""; OWNER_RECORD=""
+lock_owner_state() {
+    local _o="" _tok="" _pid="" _rest="" _st=0
+    OWNER_STATE="UNKNOWN"; OWNER_PID=""; OWNER_RECORD=""
+    _o="$(lock_owner)"
+    OWNER_RECORD="${_o}"
+    [ -n "${_o}" ] || return 2
+    _tok=""; _pid=""; _rest=""
+    read -r _tok _pid _rest <<< "${_o}" || true
+    [ -n "${_tok}" ] || return 2
+    pid_state "${_pid}"; _st=$?
+    [ "${_st}" -eq 2 ] && return 2
+    OWNER_PID="${_pid}"
+    if [ "${_st}" -eq 0 ]; then OWNER_STATE="ALIVE"; return 0; fi
+    OWNER_STATE="DEAD"; return 1
+}
+
+# lock_hint - what the operator may SAFELY do, decided by the PRIMITIVE and by
+# a PROVEN owner state.
+#
+# The two primitives need OPPOSITE advice: a flock target must never be
+# unlinked, because the kernel releases it and unlinking lets another process
+# lock a fresh inode at the same path. The fallback DIRECTORY may be removed,
+# but ONLY when the recorded owner is demonstrably DEAD. An ALIVE (including
+# SIGSTOPped) or UNKNOWN owner produces NO removal command at all.
 lock_hint() {
-    local _o="" _op=""
+    local _st=0
     if [ -d "${lock}" ]; then
-        _o="$(lock_owner)"; _op=""
-        [ -n "${_o}" ] && set -- ${_o} && _op="${2:-}"
-        if [ -z "${_o}" ]; then
-            log "  ${lock} is a DIRECTORY with NO owner record - it may be mid-acquire."
-            log "  Do NOT remove it; re-check in a moment."
+        log "${lock} is a DIRECTORY: the mkdir fallback."
+        log "Used only where util-linux flock is missing."
+        lock_owner_state; _st=$?
+        if [ -n "${OWNER_RECORD}" ]; then
+            log "Owner record: ${OWNER_RECORD}"
         else
-            log "  ${lock} is a DIRECTORY (mkdir fallback). Owner record: ${_o}"
-            log "  A SUSPENDED process still exists (state T), so a quiet ps proves nothing:"
-            log "    ps -o pid,stat,cmd -p ${_op}"
-            log "  Only if that prints NOTHING remove THAT DIRECTORY. The [ -d ] guard"
-            log "  keeps the command from ever touching a file at the same path:"
-            log "    [ -d '${lock}' ] && rm -rf '${lock}'"
+            log "Owner record is missing or empty."
         fi
+        case "${_st}" in
+            0)
+                log "Owner pid ${OWNER_PID} is ALIVE: the lock is still held, so do NOT remove it."
+                log "A suspended process still exists (state T) and may resume, so a quiet ps"
+                log "is no proof of death. Wait for it to finish, or stop it deliberately."
+                log "  ps -o pid,stat,cmd -p ${OWNER_PID}"
+                ;;
+            1)
+                log "Owner pid ${OWNER_PID} is DEAD: /proc/${OWNER_PID} is absent, so the kernel"
+                log "reaped it and it cannot still hold the lock."
+                log "Confirm with (it must print nothing):"
+                log "  ps -o pid,stat,cmd -p ${OWNER_PID}"
+                log "Then remove THAT DIRECTORY. The [ -d ] guard makes this a no-op if the"
+                log "path is not a directory:"
+                log "  [ -d '${lock}' ] && rm -rf '${lock}'"
+                ;;
+            *)
+                log "Ownership is UNKNOWN: the record does not name a process that can be checked."
+                log "UNKNOWN is NOT dead: an empty record also exists for an instant between"
+                log "taking the lock and recording its owner, and a malformed one names no"
+                log "process at all. Removing it would be a guess that can give the lock to two"
+                log "processes at once."
+                log "Do NOT remove it. Re-check in a moment; if it persists, inspect the command"
+                log "by hand before doing anything."
+                ;;
+        esac
     elif [ -e "${lock}" ]; then
-        log "  ${lock} is a REGULAR FILE (flock target): NEVER delete it."
-        log "  The kernel releases it when the holder exits, and unlinking it would let"
-        log "  another process lock a DIFFERENT inode - two holders, no exclusion."
+        log "${lock} is a REGULAR FILE: the flock target used on Rocky Linux 9."
+        log "NEVER delete it. The kernel releases the lock when the holder exits, so a"
+        log "surviving file is NOT evidence of a stuck run, and unlinking it would let"
+        log "another process lock a DIFFERENT inode at the same path - two holders."
+        log "If this seems stuck, inspect the owning process; do not touch the file."
     else
-        log "  no lock file or directory is present at ${lock}"
+        log "No lock file or directory is present at ${lock}."
     fi
 }
 
@@ -7153,7 +7256,7 @@ lock_hint() {
 # The file is never deleted: unlinking a flock target is how the same lock
 # ends up held by two processes.
 lock_acquire() {
-    local own otok opid ostart now age tries=0 empty=0 fd=""
+    local own otok opid ostart now age tries=0 empty=0 fd="" lst=0
     if command -v flock >/dev/null 2>&1; then
         # APPEND, never truncate: a FAILED attempt must leave the current
         # holder's identity readable instead of wiping it.
@@ -7182,7 +7285,8 @@ lock_acquire() {
             return 0
         fi
         own="$(lock_owner)"; otok=""; opid=""; ostart=""
-        [ -n "${own}" ] && set -- ${own} && { otok="$1"; opid="${2:-}"; ostart="${3:-}"; }
+        # read, not "set --": a tampered record must not be glob-expanded.
+        if [ -n "${own}" ]; then read -r otok opid ostart <<< "${own}" || true; fi
         if [ "${otok}" = "${token}" ]; then
             log "this execution already holds the rollback lock - standing down"
             return 2
@@ -7211,17 +7315,20 @@ lock_acquire() {
         #
         # So this refuses. flock, which is what Rocky 9 provides, has none of
         # this: the kernel releases a dead holder itself.
-        # TRI-STATE, all failing closed: only the WORDING changes, so nobody is
-        # told a lock is abandoned when its owner may simply have been suspended.
-        pst=2
-        if [ -d "/proc" ]; then
-            if [ -d "/proc/${opid}" ]; then pst=0; else pst=1; fi
-        fi
-        case "${pst}" in
-            0) log "rollback lock held by LIVE pid ${opid} - standing down" ;;
-            1) log "rollback lock owner pid ${opid} is DEAD - not taking it over"
+        #
+        # TRI-STATE, all failing closed, and the CLASSIFICATION IS THE SAME ONE
+        # THE MAIN IMPLEMENTATION USES. Testing /proc/<pid> directly was wrong:
+        # a malformed record ("token not-a-pid 1700000000") has no /proc entry
+        # for the same reason a typo has none, so it fell into the DEAD branch
+        # and this process was told to remove a lock nobody could prove was
+        # abandoned. lock_owner_state validates the record first and answers
+        # UNKNOWN for anything that does not name a real process.
+        lock_owner_state; lst=$?
+        case "${lst}" in
+            0) log "rollback lock held by LIVE pid ${OWNER_PID} - standing down" ;;
+            1) log "rollback lock owner pid ${OWNER_PID} is DEAD - not taking it over"
                lock_hint ;;
-            *) log "rollback lock ownership UNKNOWN (pid ${opid}, /proc unavailable)"
+            *) log "rollback lock ownership UNKNOWN - refusing to take it over"
                lock_hint ;;
         esac
         return 1
@@ -8256,11 +8363,9 @@ _fw_watch_claim() {
         0|2) : ;;
         *)
             add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
-            add_output_line "[INFO]   $(_fw_lock_owner "${_root}/active.lock")"
             [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
-            add_output_line "[INFO] A lock is NEVER removed automatically: a suspended owner"
-            add_output_line "[INFO] looks exactly like a dead one, and taking its lock would"
-            add_output_line "[INFO] let two runs reload the firewall at once."
+            add_output_line "[INFO] No lock is ever removed automatically: what you may do"
+            add_output_line "[INFO] is decided by the primitive and by the owner's state."
             _fw_lock_recovery_hint "${_root}/active.lock"
             # Do NOT touch active.id: it belongs to the execution that really
             # owns the slot, and this process does not.

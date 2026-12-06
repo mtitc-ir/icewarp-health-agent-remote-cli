@@ -5,6 +5,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (recovery guidance requires PROVEN death)
+
+- **A non-empty owner record was treated as proof of death.** The gap between
+  "there is something in `active.lock/owner`" and "the process it names is
+  gone" is where the unsafe removal command came from: a partial record
+  (`partial-token`) or a non-numeric pid (`token not-a-pid 1700000000`) printed
+  the fallback removal instruction even though neither names a process. The
+  guidance now calls the same tri-state classifier the rest of the code uses,
+  and prints a removal command ONLY for a DEAD owner - ALIVE (including
+  SIGSTOPped) and UNKNOWN print none.
+- **The generated watchdog had the same hole, and a worse one.** Its
+  `lock_acquire` decided DEAD by testing `/proc/<pid>` directly, so a malformed
+  record landed in the DEAD branch for the same reason a typo is absent from
+  `/proc`. It now classifies through its own `pid_state` / `lock_owner_state`
+  copies of the main rules, and its `lock_hint` gives the same three answers as
+  the main implementation, word for word.
+- **A pid that is not a plain positive decimal is UNKNOWN, not DEAD.** Pids 0
+  and 1, a zero-padded pid, and a host without `/proc` are all undecidable; a
+  pid is only DEAD when the kernel has reaped it.
+- **Test cleanup no longer deletes a flock target.** `lock_pause_test.sh` now
+  removes only a DIRECTORY lock (`[ -d ]`-guarded) and asserts with `-e`
+  instead of `-d`, so the suite is correct on a host where `flock` is present.
+
 ### Fixed (operator guidance and ownership classification)
 
 - **The lock failure message told operators to delete `active.lock`.** That is
@@ -30,12 +53,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
-- `tests/firewall/lock_ownership_test.sh` - 38 cases: ALIVE/DEAD/UNKNOWN
-  classification, the empty-record mid-write window classified UNKNOWN, a dead
-  fallback owner preserved rather than removed, a flock target surviving every
-  error and release path byte-identical, and guidance that never prints a
-  removal command for a regular file. The generated watchdog is exercised
-  through its own extracted lock functions.
+- `tests/firewall/lock_ownership_test.sh` - 107 cases, run against BOTH the
+  main implementation and the generated watchdog (their guidance must be
+  identical after the line prefix is stripped). The 11-case guidance matrix
+  covers a live owner, a SIGSTOPped owner, a reaped owner, an empty record, a
+  missing record, a token with no pid, a non-numeric pid, pids 0 and 1, a
+  zero-padded pid and an `owner` that is not a file; every one of them must
+  print NO removal command except the DEAD case, whose single command must be
+  `[ -d ]`-guarded. Also: ALIVE/DEAD/UNKNOWN classification, a dead fallback
+  owner preserved rather than removed, a flock target surviving every error,
+  guidance and release path byte-identical to the end of the suite, and a
+  `/proc`-unavailable case that must degrade to UNKNOWN rather than death.
 ### Fixed (takeover guard removed - a timeout is not proof of death)
 
 - **The takeover guard could be reclaimed from a live owner.** It recovered a

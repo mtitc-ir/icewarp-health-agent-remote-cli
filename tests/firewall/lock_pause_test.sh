@@ -124,7 +124,13 @@ run_pause_case() {
     local pid
     pid="$(start_holder "$impl" "$lock" "tok-owner" "$ready" "$base/flag")"
     assert_eq "[$impl] the holder acquired the lock" "$(wait_ready "$ready")" "0"
-    assert_true "[$impl] the lock exists while the holder runs" "$([ -d "$lock" ] && echo y)"
+    # -e, not -d: on a host WITH flock the same lock is a regular FILE. The
+    # case is about exclusion and ownership, not about the primitive.
+    assert_true "[$impl] the lock exists while the holder runs" "$([ -e "$lock" ] && echo y)"
+    # Pin the primitive NOW, while the lock is held: after a release the
+    # directory is gone, so its absence cannot tell the two apart.
+    local prim="file"
+    [ -d "$lock" ] && prim="dir"
 
     # SUSPEND the owner: alive, not running. This is the dangerous state.
     kill -STOP "$pid" 2>/dev/null
@@ -133,14 +139,14 @@ run_pause_case() {
     assert_eq "[$impl] a contender cannot acquire a SUSPENDED owner's lock" \
         "$(try_once "$impl" "$lock" "tok-intruder")" "1"
     assert_true "[$impl] the suspended owner's lock is NOT removed" \
-        "$([ -d "$lock" ] && echo y)"
+        "$([ -e "$lock" ] && echo y)"
 
     # Longer than the 5 s timeout the previous implementation used.
     sleep 7
 
     assert_eq "[$impl] still refused after 7s - longer than any timeout" \
         "$(try_once "$impl" "$lock" "tok-intruder2")" "1"
-    assert_true "[$impl] the lock is STILL there" "$([ -d "$lock" ] && echo y)"
+    assert_true "[$impl] the lock is STILL there" "$([ -e "$lock" ] && echo y)"
     assert_eq "[$impl] the owner record is untouched" \
         "$(head -n 1 "$lock/owner" | cut -d' ' -f1)" "tok-owner"
 
@@ -149,10 +155,20 @@ run_pause_case() {
     : > "$base/flag"
     wait "$pid" 2>/dev/null
     sleep 0.3
-    assert_true "[$impl] the owner released on resume" "$([ ! -e "$lock" ] && echo y)"
+    # Primitive-aware: the fallback DIRECTORY disappears on release, while the
+    # flock FILE must SURVIVE - unlinking it is what breaks exclusion.
+    if [ "$prim" = "dir" ]; then
+        assert_true "[$impl] the owner released (directory gone)" "$([ ! -e "$lock" ] && echo y)"
+    else
+        assert_true "[$impl] the owner released (flock file kept, lock free)" \
+            "$([ -f "$lock" ] && echo y)"
+    fi
     assert_eq "[$impl] the lock is free again, so a contender may take it" \
         "$(try_once "$impl" "$lock" "tok-after")" "0"
-    rm -rf "$lock"
+    # Only a DIRECTORY lock is ever removed. On the flock path the file is the
+    # kernel's target and deleting it here would both hide a defect and teach
+    # the wrong recovery.
+    [ -d "$lock" ] && rm -rf "$lock"
 }
 
 run_pause_case main
@@ -162,11 +178,11 @@ run_pause_case wd
 run_ownerless_case() {
     local impl="$1" lock="$SANDBOX/$1-ownerless/restore.lock"
     mkdir -p "$(dirname "$lock")"
-    rm -rf "$lock"; mkdir -p "$lock"
+    [ -d "$lock" ] && rm -rf "$lock"; mkdir -p "$lock"
     assert_eq "[$impl] a lock with NO owner record is not taken over" \
         "$(try_once "$impl" "$lock" "tok-x")" "1"
     assert_true "[$impl] the ownerless lock is preserved" "$([ -d "$lock" ] && echo y)"
-    rm -rf "$lock"
+    [ -d "$lock" ] && rm -rf "$lock"
 }
 run_ownerless_case main
 run_ownerless_case wd
@@ -175,12 +191,12 @@ run_ownerless_case wd
 run_partial_case() {
     local impl="$1" lock="$SANDBOX/$1-partial/restore.lock"
     mkdir -p "$(dirname "$lock")"
-    rm -rf "$lock"; mkdir -p "$lock"
+    [ -d "$lock" ] && rm -rf "$lock"; mkdir -p "$lock"
     printf 'half-a-token\n' > "$lock/owner"
     assert_eq "[$impl] a partial owner record is not taken over" \
         "$(try_once "$impl" "$lock" "tok-x")" "1"
     assert_true "[$impl] the partially owned lock is preserved" "$([ -d "$lock" ] && echo y)"
-    rm -rf "$lock"
+    [ -d "$lock" ] && rm -rf "$lock"
 }
 run_partial_case main
 run_partial_case wd
@@ -212,7 +228,7 @@ run_free_race() {
         [ "$(cat "$base/ready.$i" 2>/dev/null)" = "0" ] && wins=$((wins + 1))
     done
     assert_eq "[$impl] exactly ONE of three concurrent contenders wins" "$wins" "1"
-    rm -rf "$lock"
+    [ -d "$lock" ] && rm -rf "$lock"
 }
 run_free_race main
 run_free_race wd

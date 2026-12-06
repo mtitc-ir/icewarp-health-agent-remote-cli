@@ -396,14 +396,13 @@ transaction. The rules below are invariants, not preferences.
   to resolve contention. Both release paths remove a DIRECTORY only, only for
   their own token, and report failure rather than success otherwise.
 - **A lock is NEVER taken over automatically in the mkdir fallback.** Age and
-  timeouts are not evidence of death. Ownership is classified ALIVE / DEAD /
-  UNKNOWN and all three fail closed; UNKNOWN - an empty or unreadable record,
-  which is also the instant between a flock being taken and its metadata
-  written - is never reported as abandoned. Diagnostics are primitive-aware: a
-  flock target is a regular FILE and is NEVER deleted, while the fallback
-  DIRECTORY may go only after its pid is shown GONE, using the `[ -d ]`-guarded
-  command the code prints. `flock` needs none of it - the kernel releases a
-  dead holder.
+  timeouts are not evidence of death. Ownership is ALIVE / DEAD / UNKNOWN, all
+  failing closed; UNKNOWN - empty, unreadable or malformed, a pid that is not a
+  plain positive decimal, or a host without /proc - is never "abandoned". Only
+  a PROVEN-DEAD owner gets a recovery command: a non-empty record is NOT proof,
+  so ALIVE and UNKNOWN print none, and the one printed is `[ -d ]`-guarded and
+  removes the fallback DIRECTORY only - a flock target is a regular FILE and is
+  never deleted. The generated watchdog classifies and words it identically.
 - **Pointers are never deleted.** `active.id` is written when the slot is
   claimed and replaced by the next claim; a FAILING claim does not touch it.
   `latest` is overwritten on every arm. Both are operator pointers and carry no
