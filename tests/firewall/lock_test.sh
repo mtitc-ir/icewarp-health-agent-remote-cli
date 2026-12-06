@@ -48,11 +48,17 @@ if command -v flock >/dev/null 2>&1; then
     skip_test "an expired lock is taken over" \
         "flock has no expiry to exceed"
 else
+    # A crashed holder leaves the directory behind. It is NOT taken over: the
+    # fallback cannot prove death without a race, so it fails closed and the
+    # operator is told which lock and which pid are in the way.
     mkdir -p "$LK"
     printf 'ghost 999999 1\n' > "$LK/owner"
     _fw_lock_acquire "$LK" "mine" 600
-    assert_ok "a dead owner's lock is taken over" "$?"
-    _fw_lock_release "$LK" "mine"
+    assert_eq "a lock left by a crashed run is NOT taken over automatically" "$?" "1"
+    assert_true "the stale lock is preserved for the operator" "$([ -d "$LK" ] && echo y)"
+    assert_eq "its owner record is untouched" "$(head -n 1 "$LK/owner")" "ghost 999999 1"
+    assert_true "the reason names the dead pid" "$(printf '%s' "$FW_LOCK_WHY" | grep -c 'GONE')"
+    rm -rf "$LK"
 
     # Age alone must NOT authorise a takeover: the owner here is ALIVE, so
     # the lock is respected however old its metadata looks. Fail closed.
@@ -73,6 +79,10 @@ load_bootstrap
 _fw_lock_acquire "$SANDBOX/agent/fw/watch/restore.lock" "racer-$1" 900
 echo "$1 rc=$?" >> "$SANDBOX/race.out"
 sleep 1
+# The winner releases explicitly: the mkdir fallback has no kernel cleanup,
+# so a test that leaves the directory behind would block the cases after it.
+_fw_lock_release "$SANDBOX/agent/fw/watch/restore.lock" "racer-$1"
+
 RACE
 
 : > "$SANDBOX/race.out"

@@ -5,6 +5,38 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (takeover guard removed - a timeout is not proof of death)
+
+- **The takeover guard could be reclaimed from a live owner.** It recovered a
+  guard that outlived a five-second wait, on the assumption that a surviving
+  guard must be abandoned. A process suspended inside its critical section
+  (SIGSTOP, scheduling delay, freeze) is **alive**, resumes, and would then
+  run the takeover beside the process that had claimed its guard - the same
+  class of concurrent takeover the guard was added to remove.
+- **The guard is gone, and the fallback now fails closed.** Removing it
+  safely needs an atomic "remove only if it is still the same owner", which
+  the shell cannot express; every look-then-remove leaks a window, and a
+  guard only moves that window one level up. A lock is therefore left exactly
+  where it is: the caller is told which lock and which pid are in the way, and
+  an operator decides. On the supported platform `flock` is used instead,
+  where the kernel releases a dead holder with no recovery logic at all.
+- **Liveness is decided without guessing.** `_fw_pid_state` reports alive for
+  any pid whose `/proc` entry exists - a failed `kill -0` there means EPERM,
+  i.e. the process very much exists - dead only when the kernel has reaped it,
+  and undecidable when `/proc` is unavailable.
+- **An abandoned rollback lock is no longer reported as "the watchdog owns
+  it".** The interactive path distinguishes a live holder (stand down, rc 3)
+  from a lock nobody can restore from (rc 1, with the pid and the manual
+  command), so a dead watcher cannot be mistaken for a working one.
+
+### Added
+
+- `tests/firewall/lock_pause_test.sh` - 29 cases run against BOTH the main
+  implementation and the lock functions extracted from the generated
+  watchdog: an owner suspended with SIGSTOP is not displaced, is still not
+  displaced after 7 s (longer than the old timeout), resumes and releases
+  safely; an ownerless or partially written lock is never taken over; three
+  concurrent contenders produce exactly one owner.
 ### Fixed (follow-up review - watchdog lock release and stale takeover)
 
 - **The generated watchdog still carried a literal `.stale.# Changelog - IceWarp Health Agent

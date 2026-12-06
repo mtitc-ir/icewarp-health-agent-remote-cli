@@ -55,7 +55,10 @@ sandbox_init >/dev/null 2>&1
 load_bootstrap
 _fw_lock_acquire "$1" "holder-$$" 900
 echo "held" > "$2"
-sleep 4
+# Long enough to outlive the assertions: if it exits first, the lock is
+# correctly reported as ABANDONED rather than owned, and the test would be
+# asserting the wrong thing.
+sleep 30
 HOLD
 
 HARNESS="$TESTS_DIR/lib/harness.sh" bash "$HOLDER" \
@@ -79,7 +82,10 @@ else
     skip_test "the owner is reported as the watchdog" "same reason"
     skip_test "the interactive path applied nothing" "same reason"
 fi
+kill -TERM "$hold" 2>/dev/null || true
 wait "$hold" 2>/dev/null || true
+# The mkdir fallback has no kernel cleanup, so the test clears what it created.
+rm -rf "$SANDBOX/agent/fw/watch/restore.lock" 2>/dev/null || true
 
 # ---- confirmation with nothing armed is not an error -------------------
 FW_WATCH_DIR=""

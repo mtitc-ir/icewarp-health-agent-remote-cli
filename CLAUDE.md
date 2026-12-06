@@ -396,11 +396,13 @@ transaction. The rules below are invariants, not preferences.
   not by cleanup, not when empty, and not to resolve contention. `_fw_lock_release`
   and the watchdog's `lock_release` remove a DIRECTORY only, only when the owner
   line names their own token, and report failure (not success) otherwise.
-- **A LIVE owner is never displaced.** Age does not authorise a takeover: a
-  clock step or a long-held lock must not hand a healthy restorer's lock to a
-  second process. Only a dead or unparseable owner is stale. Stale removal is
-  serialised through a short-lived `<lock>.takeover` guard directory, so two
-  processes cannot both remove it and then both acquire.
+- **A lock is NEVER taken over automatically in the mkdir fallback.** Age and
+  timeouts are not evidence of death: a SIGSTOPped owner is alive and resumes.
+  A guard around the removal only relocates the problem, since the guard then
+  needs the same recovery. Safe removal needs an atomic "remove only if still
+  the same owner", which the shell does not have, so this path FAILS CLOSED:
+  the lock and its pid are preserved and reported, and an operator decides.
+  `flock` needs none of it - the kernel releases a dead holder by itself.
 - **Pointers are never deleted.** `active.id` is written when the slot is
   claimed and replaced by the next claim; a FAILING claim does not touch it.
   `latest` is overwritten on every arm. Both are operator pointers and carry no

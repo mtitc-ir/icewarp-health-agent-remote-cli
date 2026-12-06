@@ -6675,6 +6675,31 @@ if ! declare -p FW_LOCK_FDS >/dev/null 2>&1; then
     declare -gA FW_LOCK_TOKENS=()
 fi
 
+# _fw_pid_state <pid> - 0 alive, 1 DEFINITELY dead, 2 cannot be decided.
+#
+# "Definitely dead" is the only state that could ever justify taking a lock
+# from its recorded owner, so it must be established without inference:
+#   * /proc/<pid> present  -> the process EXISTS (alive, whatever kill says;
+#     a failed kill -0 is then EPERM, which means it is somebody else's and
+#     very much alive),
+#   * /proc/<pid> absent   -> the kernel has reaped it: dead, and a reaped
+#     pid cannot be resumed,
+#   * no /proc at all      -> nothing is decidable.
+# A timeout is NOT evidence of death: a SIGSTOPped or merely delayed process
+# is alive, resumes, and would then run a critical section another process
+# had already claimed.
+_fw_pid_state() {
+    local _p="$1"
+    [[ "${_p}" =~ ^[0-9]+$ ]] || return 2
+    (( _p > 1 )) || return 2
+    if [[ -d /proc ]]; then
+        [[ -d "/proc/${_p}" ]] && return 0
+        return 1
+    fi
+    kill -0 "${_p}" 2>/dev/null && return 0
+    return 2
+}
+
 # _fw_lock_held_by_me <lockpath> - does THIS shell currently hold this path?
 _fw_lock_held_by_me() {
     local _lf="$1"
@@ -6706,7 +6731,7 @@ _fw_lock_acquire() {
     # $3 is kept for call-site compatibility; the age bound no longer
     # authorises taking a lock from a live owner (see below).
     local _lf="$1" _tok="$2" _max="${3:-900}" _try=0 _fd="" _empty=0
-    local _own="" _otok="" _opid="" _ostart="" _now=0 _age=0
+    local _own="" _otok="" _opid="" _ostart="" _now=0 _age=0 _pst=0
     [[ -n "${_lf}" && -n "${_tok}" ]] || return 1
 
     # ---- RE-ENTRY FIRST, BEFORE ANY FILE IS OPENED ----------------------
@@ -6747,7 +6772,10 @@ _fw_lock_acquire() {
         return 1
     fi
 
-    while (( _try < 40 )); do
+    # ---- mkdir fallback ---------------------------------------------------
+    # One attempt, then a short grace for the "directory exists, owner not yet
+    # written" window. Anything else FAILS CLOSED - see above.
+    while (( _try < 10 )); do
         if mkdir "${_lf}" 2>/dev/null; then
             printf '%s %s %s\n' "${_tok}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
                 > "${_lf}/owner" 2>/dev/null
@@ -6763,63 +6791,59 @@ _fw_lock_acquire() {
 
         [[ "${_otok}" == "${_tok}" ]] && return 2
 
-        _now="$(date +%s 2>/dev/null || echo 0)"
-        [[ "${_ostart}" =~ ^[0-9]+$ ]] && _age=$(( _now - _ostart ))
-
-        # The "directory exists, owner not yet written" window. Treating it as
-        # stale would admit a second holder, so it gets a short grace period;
-        # the bound keeps recovery from a crashed acquire possible.
         if [[ -z "${_otok}" ]]; then
-            _empty=$(( _empty + 1 ))
-            if (( _empty < 10 )); then
-                sleep 0.2 2>/dev/null || sleep 1
-                _try=$(( _try + 1 ))
-                continue
-            fi
+            # A holder may be mid-acquire. Wait briefly, then give up:
+            # removing it would be a guess, and a guess is how two holders
+            # appear.
+            _try=$(( _try + 1 ))
+            sleep 0.2 2>/dev/null || sleep 1
+            continue
         fi
 
-        # A LIVE owner is never displaced, however old its metadata looks.
-        # The age bound deliberately does NOT authorise a takeover: a clock
-        # step or a long-held lock would otherwise hand a healthy restorer's
-        # lock to a second process. Fail closed and let the operator decide.
-        if [[ -n "${_opid}" ]] && [[ "${_opid}" =~ ^[0-9]+$ ]] \
-           && kill -0 "${_opid}" 2>/dev/null; then
-            return 1
-        fi
-
-        # ---- STALE TAKEOVER, SERIALISED ---------------------------------
-        # Renaming the directory aside is NOT safe here: a second process
-        # that already judged the old owner dead would rename away the lock
-        # a winner had just recreated, and two restorers would follow.
-        # A short-lived guard directory makes "re-check then remove" atomic,
-        # and nothing is ever renamed, so a live lock cannot be displaced.
-        _guard="${_lf}.takeover"
-        if mkdir "${_guard}" 2>/dev/null; then
-            _own="$(_fw_lock_owner "${_lf}")"
-            _otok=""; _opid=""; _ostart=""
-            [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
-            if [[ -z "${_otok}" ]]; then
-                :   # anonymous: a holder may be mid-acquire, never remove
-            elif [[ "${_opid}" =~ ^[0-9]+$ ]] && kill -0 "${_opid}" 2>/dev/null; then
-                :   # a live holder: never remove
-            else
-                rm -rf "${_lf}" 2>/dev/null
-            fi
-            rm -rf "${_guard}" 2>/dev/null
-        else
-            # Another process is performing the takeover; wait for it.
-            local _gtry=0
-            while [[ -e "${_guard}" ]] && (( _gtry < 50 )); do
-                sleep 0.1 2>/dev/null || sleep 1
-                _gtry=$(( _gtry + 1 ))
-            done
-            # The guard is held for microseconds, so one that outlives the
-            # wait was left by a crash: clear it so recovery can continue.
-            [[ -e "${_guard}" ]] && rm -rf "${_guard}" 2>/dev/null
-        fi
-        _try=$(( _try + 1 ))
+        # ---- NO AUTOMATIC TAKEOVER IN THE FALLBACK ----------------------
+        # Taking a lock from a process that is merely SLOW is indistinguishable
+        # from taking it from one that is dead, unless the shell can test and
+        # remove the SAME lock in one indivisible step. It cannot: every
+        # "look, then remove" leaks a window in which another process removes
+        # what a previous winner just created, and two holders appear.
+        #
+        # A guard around the removal only moves the problem: the guard needs
+        # the same recovery, and recovering it by a timeout is exactly the
+        # assumption that a SIGSTOPped (but alive) owner is dead. It is not.
+        #
+        # So this path FAILS CLOSED. The lock is preserved, the caller is told
+        # which lock and which pid, and an operator decides. On the supported
+        # platform flock is present, where the kernel releases a dead holder
+        # by itself and none of this arises.
+        FW_LOCK_BLOCKED="${_lf}/owner"
+        _fw_pid_state "${_opid}"; _pst=$?
+        case "${_pst}" in
+            0) FW_LOCK_WHY="held by live pid ${_opid}" ;;
+            1) FW_LOCK_WHY="owner pid ${_opid} is GONE (left by a crashed run)" ;;
+            *) FW_LOCK_WHY="owner pid ${_opid} cannot be checked" ;;
+        esac
+        return 1
     done
+
+    FW_LOCK_BLOCKED="${_lf}/owner"
+    FW_LOCK_WHY="no owner recorded after ${_try} waits"
     return 1
+}
+
+# _fw_lock_owner_is_live <lockpath> - rc 0 when the recorded holder is alive.
+#
+# Used to tell "somebody is restoring right now" from "somebody DIED holding
+# this and nobody may take it over", which are different failures.
+_fw_lock_owner_is_live() {
+    local _lf="$1" _own="" _tok="" _pid="" _rest=""
+    [[ -e "${_lf}" ]] || return 1
+    _own="$(_fw_lock_owner "${_lf}")"
+    [[ -n "${_own}" ]] || return 1
+    read -r _tok _pid _rest <<< "${_own}"
+    [[ "${_pid}" =~ ^[0-9]+$ ]] || return 1
+    # _fw_pid_state reports a STATUS, not output: compare the status.
+    _fw_pid_state "${_pid}"
+    (( $? == 0 ))
 }
 
 # _fw_lock_release <lockpath> <token> - release ONLY what this shell acquired.
@@ -6939,10 +6963,14 @@ _fw_watch_arm() {
     case $? in
         0|2) : ;;
         *)
-            add_output_line "[FAIL] Another Configure CSF run is still active:"
+            add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
             add_output_line "[INFO]   $(_fw_lock_owner "${_root}/active.lock")"
-            add_output_line "[INFO] Wait for it to finish. If that process is gone, remove:"
-            add_output_line "[INFO]   ${_root}/active.lock"
+            [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
+            add_output_line "[INFO] A lock is NEVER removed automatically: a suspended owner"
+            add_output_line "[INFO] looks exactly like a dead one, and taking its lock would"
+            add_output_line "[INFO] let two runs reload the firewall at once."
+            add_output_line "[INFO] Confirm with ps that no run is active, then remove BY HAND:"
+            add_output_line "[INFO]   rm -rf ${_root}/active.lock"
             return 1
             ;;
     esac
@@ -6995,9 +7023,7 @@ snap="$1"; state="$2"; token="$3"; timeout="$4"
 # two runs restore the tables concurrently, which is the race it exists to
 # prevent.
 lock="${state%/*}/restore.lock"
-# A restorer may legitimately hold the lock for a long time; this only bounds
-# how long an UNOWNED or DEAD-OWNED lock is respected.
-lockmax=900
+
 
 log() { printf '[fw-watchdog] %s\n' "$*" ; }
 
@@ -7009,11 +7035,11 @@ confirmation() {
 }
 
 # --- atomic rollback lock ---------------------------------------------------
-# mkdir is the only primitive here that is atomic on every filesystem we can
-# meet, and it needs no extra package and no open descriptor kept alive across
-# a reboot. The owner file carries the token, the pid and the start time, so a
-# lock can be identified, and a lock whose owner is gone can be taken over
-# instead of blocking recovery forever.
+# The owner file carries the token, the pid and the start time, so a lock can
+# be IDENTIFIED. It is never removed automatically: on flock the kernel
+# releases a dead holder, and in the mkdir fallback an automatic takeover
+# cannot be made race-free, so that path fails closed and says which lock and
+# which pid are in the way.
 lock_owner() {
     # Two forms: a FILE when flock is the primitive, a DIRECTORY with an
     # owner inside when the mkdir fallback is in use. Reading only one of
@@ -7065,10 +7091,8 @@ lock_acquire() {
             log "this execution already holds the rollback lock - standing down"
             return 2
         fi
-        now="$(date +%s 2>/dev/null || echo 0)"; age=0
-        case "${ostart}" in ''|*[!0-9]*) : ;; *) age=$((now - ostart)) ;; esac
-        # "Directory exists, owner not yet written": give it a bounded grace
-        # period rather than calling a live holder stale.
+        # "Directory exists, owner not yet written": give it a short grace
+        # period, then FAIL CLOSED rather than guess.
         if [ -z "${otok}" ]; then
             empty=$((empty + 1))
             if [ "${empty}" -lt 10 ]; then
@@ -7076,45 +7100,37 @@ lock_acquire() {
                 tries=$((tries + 1))
                 continue
             fi
-        fi
-        # The bound is the LOCK lifetime, never the rollback timeout: using
-        # "timeout" here meant a 1s rollback window made every live lock look
-        # stale after one second and stole it from a healthy restorer.
-        if [ -n "${opid}" ] && kill -0 "${opid}" 2>/dev/null && [ "${age}" -lt "${lockmax}" ]; then
-            log "rollback lock held by live pid ${opid} (age ${age}s) - standing down"
+            log "rollback lock exists with no owner recorded - refusing to take it over"
+            log "  clear it by hand only after confirming nothing holds it: ${lock}"
             return 1
         fi
-        # Only the winner of the atomic rename may retry mkdir: a loser that
-        # also acquired would put two restorers on one table.
-        # ---- STALE TAKEOVER, SERIALISED ---------------------------------
-        # Renaming the directory aside is NOT safe: a second process that
-        # already judged the old owner dead would rename away the lock a
-        # winner had just recreated, and TWO restorers would follow. A
-        # short-lived guard directory makes "re-check then remove" atomic,
-        # and nothing is ever renamed, so a live lock cannot be displaced.
-        guard="${lock}.takeover"
-        if mkdir "${guard}" 2>/dev/null; then
-            own="$(lock_owner)"; otok=""; opid=""; ostart=""
-            [ -n "${own}" ] && set -- ${own} && { otok="$1"; opid="${2:-}"; ostart="${3:-}"; }
-            if [ -z "${otok}" ]; then
-                :   # anonymous: a holder may be mid-acquire, never remove
-            elif [ -n "${opid}" ] && kill -0 "${opid}" 2>/dev/null; then
-                :   # a live holder: never remove
+        # ---- NO AUTOMATIC TAKEOVER IN THE FALLBACK ----------------------
+        # Taking a lock from a merely SLOW process is indistinguishable from
+        # taking it from a dead one unless the same lock can be tested and
+        # removed in one indivisible step, which the shell cannot do. A guard
+        # around the removal only moves the problem: the guard needs the same
+        # recovery, and recovering it by a TIMEOUT assumes a SIGSTOPped but
+        # alive owner is dead. It is not, and it would resume and restore
+        # beside the process that took over.
+        #
+        # So this refuses. flock, which is what Rocky 9 provides, has none of
+        # this: the kernel releases a dead holder itself.
+        if [ -d "/proc" ]; then
+            if [ -d "/proc/${opid}" ]; then
+                log "rollback lock held by live pid ${opid} - standing down"
             else
-                log "taking over a stale rollback lock (token=[${otok}] pid=[${opid}])"
-                rm -rf "${lock}" 2>/dev/null
+                log "rollback lock is stale (owner pid ${opid} is gone) - NOT taking it over"
+                log "  clear it by hand only after confirming nothing holds it: ${lock}"
             fi
-            rm -rf "${guard}" 2>/dev/null
         else
-            gtry=0
-            while [ -e "${guard}" ] && [ "${gtry}" -lt 50 ]; do
-                sleep 0.1 2>/dev/null || sleep 1
-                gtry=$((gtry + 1))
-            done
-            [ -e "${guard}" ] && rm -rf "${guard}" 2>/dev/null
+            log "rollback lock held by pid ${opid} and /proc is unavailable - standing down"
         fi
-        tries=$((tries + 1))
+        return 1
     done
+    # The lock directory existed through the whole grace period and never
+    # produced an owner: fail closed.
+    log "rollback lock exists with no owner recorded - refusing to take it over"
+    log "  clear it by hand only after confirming nothing holds it: ${lock}"
     return 1
 }
 
@@ -8140,10 +8156,14 @@ _fw_watch_claim() {
     case "${_rc}" in
         0|2) : ;;
         *)
-            add_output_line "[FAIL] Another Configure CSF run is still active:"
+            add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
             add_output_line "[INFO]   $(_fw_lock_owner "${_root}/active.lock")"
-            add_output_line "[INFO] Wait for it to finish. If that process is gone, remove:"
-            add_output_line "[INFO]   ${_root}/active.lock"
+            [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
+            add_output_line "[INFO] A lock is NEVER removed automatically: a suspended owner"
+            add_output_line "[INFO] looks exactly like a dead one, and taking its lock would"
+            add_output_line "[INFO] let two runs reload the firewall at once."
+            add_output_line "[INFO] Confirm with ps that no run is active, then remove BY HAND:"
+            add_output_line "[INFO]   rm -rf ${_root}/active.lock"
             # Do NOT touch active.id: it belongs to the execution that really
             # owns the slot, and this process does not.
             return 1
@@ -8258,9 +8278,17 @@ _fw_rollback() {
             return 0
             ;;
         *)
-            # The watchdog owns the rollback. NEVER restore beside it.
-            FW_ROLLBACK_BY="watchdog"
-            return 3
+            # Somebody else holds the rollback lock. WHO matters: a live
+            # holder means the watchdog owns the rollback and this process
+            # must stand down (rc 3); an ABANDONED lock means nobody can
+            # restore, which is a different failure and must not be dressed
+            # up as "the watchdog is handling it".
+            if _fw_lock_owner_is_live "${_lock}"; then
+                FW_ROLLBACK_BY="watchdog"
+                return 3
+            fi
+            FW_ROLLBACK_BY="blocked (abandoned rollback lock)"
+            return 1
             ;;
     esac
 }

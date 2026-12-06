@@ -117,25 +117,20 @@ for id in A B C; do
 done
 wait
 
-assert_eq "exactly one process wins the concurrent stale takeover" \
-    "$(count_lines "$SANDBOX/calls")" "1"
+# A stale lock is NOT taken over by anyone: three contenders must all refuse,
+# so there are zero restores and the lock survives untouched.
+assert_eq "a stale lock is taken over by NOBODY" \
+    "$(count_lines "$SANDBOX/calls")" "0"
+assert_true "the stale lock is preserved for the operator" \
+    "$([ -d "$RACE_LOCK" ] && echo y)"
+assert_eq "its owner record is untouched" \
+    "$(head -n 1 "$RACE_LOCK/owner")" "dead 999999 1700000000"
+assert_eq "all three contenders refused" \
+    "$(grep -l 'NOT taking it over' "$SANDBOX"/race-*.log 2>/dev/null | wc -l | tr -d ' ')" "3"
 
-# The outcome alone could also be produced by three processes each creating a
-# fresh lock, so assert the TAKEOVER PATH really ran.
-assert_true "at least one contender took over the stale lock" \
-    "$(grep -l 'taking over a stale rollback lock' "$SANDBOX"/race-*.log 2>/dev/null | head -n 1)"
-assert_true "at least one contender stood down as not-the-owner" \
-    "$(grep -l 'standing down' "$SANDBOX"/race-*.log 2>/dev/null | head -n 1)"
-
-# The winner releases at finish, so the lock may legitimately be gone. What
-# must NOT happen is the dead owner still holding it, or a second restore.
-if [ -e "$RACE_LOCK" ]; then
-    _win="$(head -n 1 "$RACE_LOCK/owner" 2>/dev/null | cut -d' ' -f1)"
-    assert_eq "the stale dead owner no longer holds the lock" \
-        "$([ "$_win" = "dead" ] && echo still-dead || echo taken)" "taken"
-else
-    assert_true "the winner released the lock when it finished" "y"
-fi
+# The lock must still be the stale one, byte for byte: nobody may "recover" it.
+assert_true "the preserved lock is still the same directory" \
+    "$([ -f "$RACE_LOCK/owner" ] && echo y)"
 
 sandbox_destroy
 suite_end

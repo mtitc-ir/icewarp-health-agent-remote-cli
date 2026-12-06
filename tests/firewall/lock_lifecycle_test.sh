@@ -154,10 +154,10 @@ assert_true "the live watchdog's state survived the reap" \
     "$([ -d "$LIVE" ] && echo y)"
 
 # ------------------------------- 12. stale active.id recovered, inode kept
+# A crashed run released its flock in the kernel but left its POINTER behind.
+# The pointer must not block the next claim, and the lock inode must survive.
 rm -rf "$ROOT/active.lock"
 printf 'dead-exec\n' > "$ROOT/active.id"
-mkdir -p "$ROOT/active.lock"
-printf 'stale-token 999999 1\n' > "$ROOT/active.lock/owner"
 _fw_watch_claim "fresh-exec" >/dev/null 2>&1
 _claimrc=$?
 assert_ok "a stale active.id does not block a new claim" "$_claimrc"
