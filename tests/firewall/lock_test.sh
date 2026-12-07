@@ -54,18 +54,18 @@ else
     # fallback cannot prove death without a race, so it fails closed and the
     # operator is told which lock and which pid are in the way.
     mkdir -p "$LK"
-    printf 'ghost 999999 1\n' > "$LK/owner"
+    printf 'ghost 999999 1700000000\n' > "$LK/owner"
     _fw_lock_acquire "$LK" "mine" 600
     assert_eq "a lock left by a crashed run is NOT taken over automatically" "$?" "1"
     assert_true "the stale lock is preserved for the operator" "$([ -d "$LK" ] && echo y)"
-    assert_eq "its owner record is untouched" "$(head -n 1 "$LK/owner")" "ghost 999999 1"
+    assert_eq "its owner record is untouched" "$(head -n 1 "$LK/owner")" "ghost 999999 1700000000"
     assert_true "the reason names the dead pid" "$(printf '%s' "$FW_LOCK_WHY" | grep -c 'GONE')"
     rm -rf "$LK"
 
     # Age alone must NOT authorise a takeover: the owner here is ALIVE, so
     # the lock is respected however old its metadata looks. Fail closed.
     mkdir -p "$LK"
-    printf 'old %s 1\n' "$$" > "$LK/owner"
+    printf 'old %s 1700000000\n' "$$" > "$LK/owner"
     _fw_lock_acquire "$LK" "mine" 60
     assert_eq "a LIVE owner is not displaced by old metadata" "$?" "1"
     assert_true "its lock directory is left in place" "$([ -d "$LK" ] && echo y)"

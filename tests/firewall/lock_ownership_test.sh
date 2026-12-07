@@ -164,21 +164,25 @@ HAVE_WD=0
 [ -s "$LIB" ] && HAVE_WD=1
 assert_eq "the generated watchdog's lock prefix was extracted" "$HAVE_WD" "1"
 
-# wd_hint <dir> - the watchdog's own lock_hint for <dir>/restore.lock, with the
-# log prefix removed so it can be compared with the main implementation.
+# wd_hint <dir> [proc-dir] - the watchdog's own lock_hint for <dir>/restore.lock,
+# with the log prefix removed so it can be compared with the main one. The
+# optional proc-dir is the classifiers' TEST-ONLY argument seam (never an
+# environment variable); production passes one argument.
 wd_hint() {
-    mkdir -p "$1/state"
+    local d="$1" pr="${2:-/proc}"
+    mkdir -p "$d/state"
     (
         set +u
-        . "$LIB" "$SANDBOX/snap" "$1/state" "wd-token" 900 >/dev/null 2>&1
-        lock_hint
+        . "$LIB" "$SANDBOX/snap" "$d/state" "wd-token" 900 >/dev/null 2>&1
+        lock_hint "$pr"
     ) | sed 's/^\[fw-watchdog\] //'
 }
 
-# main_hint <lock> - the main implementation, prefix removed the same way.
+# main_hint <lock> [proc-dir] - the main implementation, prefix removed the same
+# way and with the same optional seam.
 main_hint() {
     LOG_BUFFER=()
-    _fw_lock_recovery_hint "$1"
+    _fw_lock_recovery_hint "$1" "${2:-/proc}"
     printf '%s\n' "${LOG_BUFFER[@]}" | sed 's/^\[INFO\] //'
 }
 
@@ -212,7 +216,11 @@ guidance_case() {
         "$(printf '%s' "$mg" | grep 'rm -rf' | grep -c '\[ -d ')" "$want_rm"
     assert_eq "[$name] no rmdir is suggested either" \
         "$(printf '%s' "$mg" | grep -c 'rmdir')" "0"
-    assert_eq "[$name] the generated watchdog gives IDENTICAL guidance" "$mg" "$wg"
+    # Control characters in the ECHOED record are not a decision: the main
+    # implementation sanitises them for the TUI, the watchdog logs them raw to
+    # its journal. The classification and the commands must match exactly.
+    assert_eq "[$name] the generated watchdog gives IDENTICAL guidance" \
+        "$(printf '%s' "$mg" | tr -d '\r')" "$(printf '%s' "$wg" | tr -d '\r')"
 }
 
 # ------------------------------------------------- main + watchdog guidance
@@ -232,6 +240,40 @@ guidance_case pid_one          "token 1 1700000000"       "Ownership is UNKNOWN"
 guidance_case pid_leading_zero "token 004194303 1700000000" "Ownership is UNKNOWN" "0"
 guidance_case owner_not_a_file "OWNDIR"                   "Ownership is UNKNOWN" "0"
 
+# ---- the COMPLETE record: the token, the pid and the start time are all
+# evidence, and a DEAD pid does not make an incomplete record trustworthy.
+# Every one of these carries the same reaped pid 4194303, so ANY leak in the
+# validation would surface as a removal command in the DEAD branch.
+guidance_case missing_token     "4194303 1700000000"          "Ownership is UNKNOWN" "0"
+guidance_case missing_pid       "token 1700000000"            "Ownership is UNKNOWN" "0"
+guidance_case missing_timestamp "token 4194303"               "Ownership is UNKNOWN" "0"
+guidance_case ts_nonnumeric     "token 4194303 soon"          "Ownership is UNKNOWN" "0"
+guidance_case ts_zero           "token 4194303 0"             "Ownership is UNKNOWN" "0"
+guidance_case ts_negative       "token 4194303 -1700000000"   "Ownership is UNKNOWN" "0"
+guidance_case ts_leading_zero   "token 4194303 01700000000"   "Ownership is UNKNOWN" "0"
+guidance_case ts_too_old        "token 4194303 999999999"     "Ownership is UNKNOWN" "0"
+guidance_case ts_absurd         "token 4194303 999999999999999" "Ownership is UNKNOWN" "0"
+guidance_case extra_field       "token 4194303 1700000000 junk" "Ownership is UNKNOWN" "0"
+guidance_case token_glob        "to* 4194303 1700000000"      "Ownership is UNKNOWN" "0"
+guidance_case token_slash       "to/ken 4194303 1700000000"   "Ownership is UNKNOWN" "0"
+guidance_case token_quote       "to'ken 4194303 1700000000"   "Ownership is UNKNOWN" "0"
+# A control character INSIDE the record (not at end of line): msys "head"
+# translates a trailing CRLF, so only a mid-record one is portable, and the
+# token charset check rejects it on every host.
+guidance_case record_ctrl       "$(printf 'to\rken %s 1700000000' "$DEADPID")" \
+                                "Ownership is UNKNOWN" "0"
+
+# The classification, not only the wording: a record that does not name a
+# process AND a start time is UNKNOWN even when its pid is provably reaped.
+for _spec in "no-timestamp:token $DEADPID" "extra:token $DEADPID 1700000000 x" \
+             "zero-ts:token $DEADPID 0" "no-pid:token 1700000000"; do
+    _n="${_spec%%:*}"; _r="${_spec#*:}"
+    L="$SANDBOX/cls-$_n/active.lock"; mkdir -p "$(dirname "$L")"
+    mkdir -p "$L"; printf '%s\n' "$_r" > "$L/owner"
+    classify "$L"
+    assert_eq "classification: an incomplete record is UNKNOWN ($_n)" "$CLASS_RC" "2"
+done
+
 # ------------------------- no lock at all: the path does not exist ---------
 LOG_BUFFER=()
 _fw_lock_recovery_hint "$SANDBOX/absent/restore.lock"
@@ -242,25 +284,73 @@ assert_eq "and no removal command is printed for it" \
     "$(printf '%s' "$_G" | grep -c 'rm -rf')" "0"
 
 # ------------------------- /proc unavailable: DEATH CANNOT BE PROVEN ------
-# The same record in the same directory, once with the proc filesystem present
-# and once with it pointed at a path that does not exist. Liveness then rests
-# on kill -0 alone, so the reaped pid must become UNKNOWN instead of DEAD.
+# The same record in the same directory, once against the real /proc and once
+# against a path that does not exist. Liveness then rests on kill -0 alone, so
+# the reaped pid must become UNKNOWN instead of DEAD.
+#
+# The second argument is the classifiers' TEST-ONLY seam, and it is an
+# ARGUMENT: no environment variable is consulted anywhere on this path.
+FAKE="$SANDBOX/no-such-proc"
 d="$SANDBOX/noproc"; make_lock "$d" "$DEAD_REC"
-LOG_BUFFER=(); FW_PROC_ROOT="$SANDBOX/no-such-proc" _fw_lock_recovery_hint "$d/restore.lock"
+LOG_BUFFER=(); _fw_lock_recovery_hint "$d/restore.lock" "$FAKE"
 _NP="$(printf '%s\n' "${LOG_BUFFER[@]}" | sed 's/^\[INFO\] //')"
 assert_eq "without /proc a reaped pid is UNKNOWN, not DEAD" \
     "$(printf '%s' "$_NP" | grep -c 'Ownership is UNKNOWN')" "1"
 assert_eq "without /proc no removal command is printed" \
     "$(printf '%s' "$_NP" | grep -c 'rm -rf')" "0"
-assert_eq "and the watchdog agrees without /proc" "$_NP" \
-    "$(FW_PROC_ROOT="$SANDBOX/no-such-proc" wd_hint "$d")"
+assert_eq "and the watchdog agrees without /proc" "$_NP" "$(wd_hint "$d" "$FAKE")"
 
 d="$SANDBOX/noproc-live"; make_lock "$d" "$LIVE_REC"
-LOG_BUFFER=(); FW_PROC_ROOT="$SANDBOX/no-such-proc" _fw_lock_recovery_hint "$d/restore.lock"
+LOG_BUFFER=(); _fw_lock_recovery_hint "$d/restore.lock" "$FAKE"
 _NP="$(printf '%s\n' "${LOG_BUFFER[@]}" | sed 's/^\[INFO\] //')"
 assert_eq "without /proc a live pid is still ALIVE (kill -0 answers)" \
     "$(printf '%s' "$_NP" | grep -c 'is ALIVE')" "1"
 assert_eq "and still no removal command" "$(printf '%s' "$_NP" | grep -c 'rm -rf')" "0"
+assert_eq "and the watchdog agrees a live pid is still ALIVE" "$_NP" \
+    "$(wd_hint "$d" "$FAKE")"
+
+# --------------- the seam is NOT reachable from the environment -----------
+# The previous revision read FW_PROC_ROOT from the environment. That let an
+# inherited or exported variable point a liveness test away from the real
+# /proc - at a missing tree a reaped owner becomes "unknowable" (an operator
+# is denied a recovery they are entitled to), and at a populated tree an
+# unknown owner could look dead (a removal nobody proved). Both children below
+# EXPORT that variable and must still classify the reaped pid as DEAD.
+d="$SANDBOX/env-main"; make_lock "$d" "$DEAD_REC"
+cat > "$SANDBOX/procenv_main.sh" <<'PE'
+set -u
+. "$BOOTPATH"
+_fw_lock_owner_state "$1"; _rc=$?
+echo "rc=$_rc state=$FW_LOCK_OWNER_STATE"
+PE
+OUT="$(FW_PROC_ROOT="$FAKE" bash "$SANDBOX/procenv_main.sh" "$d/restore.lock" 2>/dev/null | tail -n 1)"
+assert_eq "an exported FW_PROC_ROOT cannot redirect the MAIN classifier" "$OUT" "rc=1 state=DEAD"
+
+cat > "$SANDBOX/procenv_wd.sh" <<'PE'
+set -u
+. "$LIB" "$SNAP" "$SELF/state" wd-token 900 >/dev/null 2>&1
+lock_owner_state; _rc=$?
+echo "rc=$_rc state=$OWNER_STATE"
+PE
+OUT="$(FW_PROC_ROOT="$FAKE" LIB="$LIB" SNAP="$SANDBOX/snap" SELF="$d" \
+       bash "$SANDBOX/procenv_wd.sh" 2>/dev/null | tail -n 1)"
+assert_eq "an exported FW_PROC_ROOT cannot redirect the WATCHDOG classifier" "$OUT" "rc=1 state=DEAD"
+
+# And the same variable must not SUPPRESS a removal the operator IS entitled
+# to: with the exported override in place the DEAD guidance still prints its
+# one guarded command, so the environment cannot turn DEAD into UNKNOWN either.
+cat > "$SANDBOX/procenv_hint.sh" <<'PE'
+set -u
+. "$BOOTPATH"
+LOG_BUFFER=()
+_fw_lock_recovery_hint "$1"
+printf '%s\n' "${LOG_BUFFER[@]}"
+PE
+OUT="$(FW_PROC_ROOT="$FAKE" bash "$SANDBOX/procenv_hint.sh" "$d/restore.lock" 2>/dev/null)"
+assert_eq "the exported override does not downgrade the DEAD guidance" \
+    "$(printf '%s' "$OUT" | grep -c 'rm -rf')" "1"
+assert_eq "and that command is still [ -d ]-guarded" \
+    "$(printf '%s' "$OUT" | grep 'rm -rf' | grep -c '\[ -d ')" "1"
 
 # ------------------------------------------------------ operator guidance
 L="$SANDBOX/flock/restore.lock"; printf 'holder 12345 1700000000\n' > "$L"

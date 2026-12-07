@@ -5,6 +5,27 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (owner record validation and the proc-path seam)
+
+- **The liveness seam was an ENVIRONMENT VARIABLE.** `FW_PROC_ROOT` was read as
+  `"${FW_PROC_ROOT:-/proc}"` in both implementations, so anything that exported
+  it could point PID classification at another tree: a missing tree turns every
+  dead owner into "unknowable" (an operator is denied a recovery they are
+  entitled to), and a populated tree can turn an unknown owner into "dead" (a
+  removal nobody proved). The directory is now an optional ARGUMENT - the
+  literal `/proc` at every production call site - which no environment can
+  supply. Regression cases run BOTH implementations with `FW_PROC_ROOT`
+  exported and must still classify a reaped pid as DEAD.
+- **Only the COMPLETE owner record is trusted.** Both classifiers accepted any
+  record with a token and a canonical pid, so `<token> <pid>` with no start
+  time, an extra fourth field, or a non-numeric timestamp could still be
+  reported as DEAD and receive a removal command. The record all four writers
+  emit is exactly `<token> <pid> <epoch>`; every field is now validated (token
+  shape, canonical pid above 1, canonical epoch at or above a fixed 2001 floor)
+  and anything else is UNKNOWN. Main and watchdog apply identical rules.
+- Test fixtures now write the canonical record, and the ownership suite covers
+  twelve malformed shapes, every one of which must print no removal command.
+
 ### Fixed (recovery guidance requires PROVEN death)
 
 - **A non-empty owner record was treated as proof of death.** The gap between
@@ -53,17 +74,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
-- `tests/firewall/lock_ownership_test.sh` - 107 cases, run against BOTH the
+- `tests/firewall/lock_ownership_test.sh` - 186 cases, run against BOTH the
   main implementation and the generated watchdog (their guidance must be
-  identical after the line prefix is stripped). The 11-case guidance matrix
-  covers a live owner, a SIGSTOPped owner, a reaped owner, an empty record, a
-  missing record, a token with no pid, a non-numeric pid, pids 0 and 1, a
-  zero-padded pid and an `owner` that is not a file; every one of them must
-  print NO removal command except the DEAD case, whose single command must be
-  `[ -d ]`-guarded. Also: ALIVE/DEAD/UNKNOWN classification, a dead fallback
+  identical after the line prefix is stripped). The guidance matrix covers a
+  live owner, a SIGSTOPped owner, a reaped owner, an empty record, a missing
+  record, a token with no pid, a non-numeric pid, pids 0 and 1, a zero-padded
+  pid, an `owner` that is not a file, and twelve malformed-record shapes
+  (missing token, pid or timestamp, non-numeric/zero/negative/zero-padded/
+  too-old timestamps, an extra field and a control character). Every one of
+  them must print NO removal command except the single DEAD case, whose one
+  command must be `[ -d ]`-guarded. Also: ALIVE/DEAD/UNKNOWN classification, an
+  exported `FW_PROC_ROOT` that must move NEITHER classifier, a dead fallback
   owner preserved rather than removed, a flock target surviving every error,
-  guidance and release path byte-identical to the end of the suite, and a
-  `/proc`-unavailable case that must degrade to UNKNOWN rather than death.
+  guidance and release path byte-identical to the end of the suite, and an
+  isolated no-`/proc` case that must degrade to UNKNOWN rather than death.
 ### Fixed (takeover guard removed - a timeout is not proof of death)
 
 - **The takeover guard could be reclaimed from a live owner.** It recovered a

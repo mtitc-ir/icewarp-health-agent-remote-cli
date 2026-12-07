@@ -6671,7 +6671,7 @@ if ! declare -p FW_LOCK_FDS >/dev/null 2>&1; then
     declare -gA FW_LOCK_TOKENS=()
 fi
 
-# _fw_pid_state <pid> - 0 alive, 1 DEFINITELY dead, 2 cannot be decided.
+# _fw_pid_state <pid> [proc-dir] - 0 alive, 1 DEFINITELY dead, 2 undecidable.
 #
 # "Definitely dead" is the only state that could ever justify taking a lock
 # from its recorded owner, so it must be established without inference:
@@ -6684,17 +6684,25 @@ fi
 # A timeout is NOT evidence of death: a SIGSTOPped or merely delayed process
 # is alive, resumes, and would then run a critical section another process
 # had already claimed.
+#
+# THE SECOND ARGUMENT IS A TEST-ONLY SEAM AND THE DIRECTORY IS NOT CONFIGURABLE
+# FROM THE ENVIRONMENT. Production callers pass ONE argument, so the tree read
+# is the literal /proc. That matters: an inherited or exported variable (an
+# FW_PROC_ROOT-style knob) could point a liveness test at /nonexistent - which
+# silently turns every dead owner into "unknowable" - or at a populated tree,
+# which could turn an unknown owner into "dead" and authorise a removal. An
+# argument can only come from the caller's own code, so no environment can
+# reach this decision. The suite passes the second argument to prove the
+# no-/proc branch degrades to UNKNOWN.
 _fw_pid_state() {
-    local _p="$1" _pr="${FW_PROC_ROOT:-/proc}"
+    local _p="$1" _pr="${2:-/proc}"
     # A pid that is not a plain positive decimal NAMES NO PROCESS. "not-a-pid"
     # and "0" must be undecidable, never dead: /proc/<garbage> is absent for
     # exactly the same reason a typo is absent, so testing it would turn a
-    # malformed owner record into a "provably dead" one.
-    [[ "${_p}" =~ ^[1-9][0-9]*$ ]] || return 2
+    # malformed owner record into a "provably dead" one. The digit bound keeps
+    # the arithmetic below well away from any overflow.
+    [[ "${_p}" =~ ^[1-9][0-9]{0,8}$ ]] || return 2
     (( _p > 1 )) || return 2
-    # FW_PROC_ROOT is a TEST SEAM only: it is /proc everywhere, and the suite
-    # points it at a missing path to prove that a host without /proc yields
-    # UNKNOWN instead of DEAD. Never set it on a server.
     if [[ -d "${_pr}" ]]; then
         [[ -d "${_pr}/${_p}" ]] && return 0
         return 1
@@ -6837,7 +6845,7 @@ _fw_lock_acquire() {
     return 1
 }
 
-# _fw_lock_owner_state <lockpath> - tri-state classification of the holder.
+# _fw_lock_owner_state <lockpath> [proc-dir] - tri-state classification.
 #
 #   rc 0 / FW_LOCK_OWNER_STATE=ALIVE    the recorded pid is demonstrably present
 #   rc 1 / FW_LOCK_OWNER_STATE=DEAD     the recorded pid has been reaped
@@ -6845,15 +6853,39 @@ _fw_lock_acquire() {
 #
 # UNKNOWN is NOT dead, and must never be reported as an abandoned lock. It
 # covers the empty owner line that exists for an instant after a flock is
-# taken and before its metadata is written, a malformed or unreadable record,
-# a missing lock, and a host without /proc where liveness cannot be decided.
-# All three states fail closed; only the WORDING differs, so an operator is
-# never told that something is abandoned when nobody can prove it is.
+# taken and before its metadata is written, a missing lock, a host without
+# /proc where liveness cannot be decided, and ANY record that does not match
+# the canonical form below. All three states fail closed; only the WORDING
+# differs, so an operator is never told that something is abandoned when
+# nobody can prove it is.
+#
+# THE CANONICAL RECORD. All four writers - _fw_lock_acquire in both of its
+# branches, and the generated watchdog's lock_acquire in both of its - write
+# exactly this, via "printf '%s %s %s\n'":
+#
+#     <token> <pid> <start-epoch>      e.g.  arm-4711 4711 1765000000
+#
+# Three fields, one space between them, nothing else on the line. The token is
+# caller-generated (arm-<pid>, tui-<token>, <epoch>-<pid>-<random>-<random>);
+# the pid is "$$"; the start is "date +%s".
+#
+# "Exactly three" is a SAFETY property, not pedantry: a record is the only
+# evidence that a pid belongs to this lock, so a record this function cannot
+# fully account for must never be treated as proof of death. The pid alone is
+# not enough - "token not-a-pid 1700000000" and "token 4711 1700000000 junk"
+# both fail here and fall to UNKNOWN instead of authorising a removal.
+#
+# A pid or timestamp with a leading zero, a sign, a CR (a record edited on
+# Windows), an empty field, or a fourth field is malformed. The timestamp also
+# has a fixed sanity floor: "date +%s" cannot return 0 on a host whose clock
+# works, so 0 (the "|| echo 0" fallback) is not a plausible start time, and
+# nothing below 2001-09-09 is either. The floor is a CONSTANT, never "now":
+# classification must not depend on the clock, and it does not.
 FW_LOCK_OWNER_STATE="UNKNOWN"
 FW_LOCK_OWNER_PID=""
 FW_LOCK_OWNER_RECORD=""
 _fw_lock_owner_state() {
-    local _lf="$1" _own="" _tok="" _pid="" _rest="" _pst=0
+    local _lf="$1" _pr="${2:-/proc}" _own="" _tok="" _pid="" _start="" _extra="" _pst=0
     FW_LOCK_OWNER_STATE="UNKNOWN"
     FW_LOCK_OWNER_PID=""
     FW_LOCK_OWNER_RECORD=""
@@ -6863,18 +6895,27 @@ _fw_lock_owner_state() {
     # classified, instead of classifying and then printing something else.
     FW_LOCK_OWNER_RECORD="${_own}"
     [[ -n "${_own}" ]] || return 2
-    read -r _tok _pid _rest <<< "${_own}"
-    [[ -n "${_tok}" ]] || return 2
-    # A PID THAT IS NOT A PLAIN POSITIVE DECIMAL IS UNKNOWN, NEVER DEAD. It is
-    # the whole difference between "the kernel reaped this process" and "this
-    # text is not a pid": /proc/not-a-pid does not exist for the second reason,
-    # and reading that absence as death is how a malformed record would be
-    # turned into a removal command.
-    [[ "${_pid}" =~ ^[1-9][0-9]*$ ]] || return 2
+
+    # ---- the record itself, before any liveness claim ---------------------
+    _tok=""; _pid=""; _start=""; _extra=""
+    # read, never "set --": a tampered record must not be glob-expanded, and
+    # -r keeps a backslash literal.
+    read -r _tok _pid _start _extra <<< "${_own}"
+    # Exactly three non-empty fields, no fourth: "<token> <pid> <start>".
+    [[ -n "${_tok}" && -n "${_pid}" && -n "${_start}" && -z "${_extra}" ]] || return 2
+    # Token: what the writers produce, and nothing that could look like a path,
+    # a glob, an option or shell syntax.
+    [[ "${_tok}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || return 2
+    # PID: canonical positive decimal, no leading zero, bounded, and > 1.
+    [[ "${_pid}" =~ ^[1-9][0-9]{0,8}$ ]] || return 2
     (( _pid > 1 )) || return 2
+    # Start time: canonical positive decimal, and not the "|| echo 0" fallback.
+    [[ "${_start}" =~ ^[1-9][0-9]{0,11}$ ]] || return 2
+    (( _start >= 1000000000 )) || return 2
+
     FW_LOCK_OWNER_PID="${_pid}"
     # _fw_pid_state reports a STATUS, not output: compare the status.
-    _fw_pid_state "${_pid}"; _pst=$?
+    _fw_pid_state "${_pid}" "${_pr}"; _pst=$?
     case "${_pst}" in
         0) FW_LOCK_OWNER_STATE="ALIVE"; return 0 ;;
         1) FW_LOCK_OWNER_STATE="DEAD";  return 1 ;;
@@ -6901,12 +6942,16 @@ _fw_lock_owner_state() {
 # So the classification comes from _fw_lock_owner_state, the same helper the
 # acquire path and the rollback path use, and the only removal command this
 # function can emit is the DEAD branch's `[ -d ]`-guarded one.
+#
+# The optional second argument is _fw_pid_state's test-only proc-dir seam,
+# forwarded unchanged; production passes ONE argument and therefore reads the
+# real /proc.
 _fw_lock_recovery_hint() {
-    local _lf="$1" _st=0
+    local _lf="$1" _pr="${2:-/proc}" _st=0
     if [[ -d "${_lf}" ]]; then
         add_output_line "[INFO] ${_lf} is a DIRECTORY: the mkdir fallback."
         add_output_line "[INFO] Used only where util-linux flock is missing."
-        _fw_lock_owner_state "${_lf}"; _st=$?
+        _fw_lock_owner_state "${_lf}" "${_pr}"; _st=$?
         if [[ -n "${FW_LOCK_OWNER_RECORD}" ]]; then
             add_output_line "[INFO] Owner record: ${FW_LOCK_OWNER_RECORD}"
         else
@@ -7152,17 +7197,23 @@ lock_owner() {
     return 0
 }
 
-# pid_state <pid> - 0 alive, 1 DEFINITELY dead, 2 cannot be decided.
+# pid_state <pid> [proc-dir] - 0 alive, 1 DEFINITELY dead, 2 undecidable.
 #
 # Mirrors the main implementation exactly. A pid that is not a plain positive
 # decimal NAMES NO PROCESS: "not-a-pid" must be undecidable, never dead, even
 # though /proc/not-a-pid is absent for exactly the same reason a typo is.
+#
+# The second argument is the MAIN implementation's test-only seam and nothing
+# else: this script passes ONE argument, so it always reads the real /proc. It
+# is not an environment variable on purpose - an inherited or exported knob
+# could point a liveness test at an empty tree and turn an unknown owner into
+# a "proven dead" one.
 pid_state() {
-    local _p="$1" _pr="${FW_PROC_ROOT:-/proc}"
+    local _p="$1" _pr="${2:-/proc}"
     case "${_p}" in ''|*[!0-9]*) return 2 ;; esac
     case "${_p}" in 0*) return 2 ;; esac
+    [ "${#_p}" -le 9 ] || return 2
     [ "${_p}" -gt 1 ] 2>/dev/null || return 2
-    # FW_PROC_ROOT is a TEST SEAM and is /proc everywhere else.
     if [ -d "${_pr}" ]; then
         [ -d "${_pr}/${_p}" ] && return 0
         return 1
@@ -7171,21 +7222,48 @@ pid_state() {
     return 2
 }
 
-# lock_owner_state - ALIVE / DEAD / UNKNOWN for the recorded owner, classified
-# exactly as the main implementation does it. Sets OWNER_STATE, OWNER_PID and
-# OWNER_RECORD. UNKNOWN is NEVER dead: an empty record is the instant between
-# taking the lock and writing its owner, and a malformed pid names no process.
+# lock_owner_state [proc-dir] - ALIVE / DEAD / UNKNOWN for the recorded owner,
+# classified exactly as the main implementation does it. Sets OWNER_STATE,
+# OWNER_PID and OWNER_RECORD.
+#
+# THE CANONICAL RECORD is the one this script and bootstrap.sh both write:
+#
+#     <token> <pid> <start-epoch>\n          e.g.  arm-4711 4711 1765000000
+#
+# exactly three fields, one space between them. Anything else - a missing
+# field, a fourth field, a token that is not the shape the writers produce, a
+# pid or timestamp with a leading zero or a sign, the "|| echo 0" timestamp -
+# is UNKNOWN, and NEVER dead: the record is the only evidence tying a pid to
+# this lock, so a record that cannot be fully accounted for cannot be used to
+# authorise a removal. The timestamp floor is a constant, never "now", so the
+# classification does not depend on the clock.
 OWNER_STATE="UNKNOWN"; OWNER_PID=""; OWNER_RECORD=""
 lock_owner_state() {
-    local _o="" _tok="" _pid="" _rest="" _st=0
+    local _pr="${1:-/proc}" _o="" _tok="" _pid="" _start="" _extra="" _st=0
     OWNER_STATE="UNKNOWN"; OWNER_PID=""; OWNER_RECORD=""
     _o="$(lock_owner)"
     OWNER_RECORD="${_o}"
     [ -n "${_o}" ] || return 2
-    _tok=""; _pid=""; _rest=""
-    read -r _tok _pid _rest <<< "${_o}" || true
-    [ -n "${_tok}" ] || return 2
-    pid_state "${_pid}"; _st=$?
+    _tok=""; _pid=""; _start=""; _extra=""
+    read -r _tok _pid _start _extra <<< "${_o}" || true
+    # Exactly three non-empty fields, no fourth.
+    [ -n "${_tok}" ] && [ -n "${_pid}" ] && [ -n "${_start}" ] && [ -z "${_extra}" ] || return 2
+    # Token: <alnum><alnum . _ -> and at most 128 characters.
+    case "${_tok}" in ''|*[!A-Za-z0-9._-]*) return 2 ;; esac
+    case "${_tok}" in [A-Za-z0-9]*) : ;; *) return 2 ;; esac
+    [ "${#_tok}" -le 128 ] || return 2
+    # PID: canonical positive decimal, no leading zero, bounded, and > 1.
+    case "${_pid}" in ''|*[!0-9]*) return 2 ;; esac
+    case "${_pid}" in 0*) return 2 ;; esac
+    [ "${#_pid}" -le 9 ] || return 2
+    [ "${_pid}" -gt 1 ] 2>/dev/null || return 2
+    # Start time: canonical positive decimal, not the "|| echo 0" fallback.
+    case "${_start}" in ''|*[!0-9]*) return 2 ;; esac
+    case "${_start}" in 0*) return 2 ;; esac
+    [ "${#_start}" -le 12 ] || return 2
+    [ "${_start}" -ge 1000000000 ] 2>/dev/null || return 2
+
+    pid_state "${_pid}" "${_pr}"; _st=$?
     [ "${_st}" -eq 2 ] && return 2
     OWNER_PID="${_pid}"
     if [ "${_st}" -eq 0 ]; then OWNER_STATE="ALIVE"; return 0; fi
@@ -7200,12 +7278,15 @@ lock_owner_state() {
 # lock a fresh inode at the same path. The fallback DIRECTORY may be removed,
 # but ONLY when the recorded owner is demonstrably DEAD. An ALIVE (including
 # SIGSTOPped) or UNKNOWN owner produces NO removal command at all.
+#
+# The optional argument is lock_owner_state's test-only proc-dir seam and is
+# forwarded unchanged; lock_acquire calls this with NO argument.
 lock_hint() {
-    local _st=0
+    local _pr="${1:-/proc}" _st=0
     if [ -d "${lock}" ]; then
         log "${lock} is a DIRECTORY: the mkdir fallback."
         log "Used only where util-linux flock is missing."
-        lock_owner_state; _st=$?
+        lock_owner_state "${_pr}"; _st=$?
         if [ -n "${OWNER_RECORD}" ]; then
             log "Owner record: ${OWNER_RECORD}"
         else

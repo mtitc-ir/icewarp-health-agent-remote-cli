@@ -397,12 +397,13 @@ transaction. The rules below are invariants, not preferences.
   their own token, and report failure rather than success otherwise.
 - **A lock is NEVER taken over automatically in the mkdir fallback.** Age and
   timeouts are not evidence of death. Ownership is ALIVE / DEAD / UNKNOWN, all
-  failing closed; UNKNOWN - empty, unreadable or malformed, a pid that is not a
-  plain positive decimal, or a host without /proc - is never "abandoned". Only
-  a PROVEN-DEAD owner gets a recovery command: a non-empty record is NOT proof,
-  so ALIVE and UNKNOWN print none, and the one printed is `[ -d ]`-guarded and
-  removes the fallback DIRECTORY only - a flock target is a regular FILE and is
-  never deleted. The generated watchdog classifies and words it identically.
+  failing closed; UNKNOWN - empty, malformed, or a host without /proc - is never
+  "abandoned". The COMPLETE canonical `<token> <pid> <epoch>` is validated before
+  any liveness claim, and only then does a PROVEN-DEAD owner get a recovery
+  command: ALIVE and UNKNOWN print none, and the one printed is `[ -d ]`-guarded
+  and removes the fallback DIRECTORY only - a flock target is a regular FILE and
+  is never deleted. The watchdog matches it, and the proc path is an ARGUMENT
+  (test seam), never an environment variable.
 - **Pointers are never deleted.** `active.id` is written when the slot is
   claimed and replaced by the next claim; a FAILING claim does not touch it.
   `latest` is overwritten on every arm. Both are operator pointers and carry no
@@ -544,10 +545,9 @@ order that works:
   still appears — because SmartDiscover public URLs override the header —
   `_url_port_check` prints `[WARN]` with the exact console path. It never fails
   the run, and only the operator can change that setting.
-- **`servicebind.dat` is not written any more.** The whole overlay and its
-  mail guard were removed: with the global bind empty there is nothing to
-  override. `_icewarp_servicebind_content/_file/_write/_restore` and
-  `bind_icewarp_web_to_loopback` are gone.
+- **`servicebind.dat` is not written any more.** The overlay and its mail guard
+  were removed: with the global bind empty there is nothing to override
+  (`_icewarp_servicebind_*`, `bind_icewarp_web_to_loopback`).
 - **The global bind must stay EMPTY.** Anything specific drags SMTP/IMAP/POP3
   to that address — that is exactly how 25/143/993 once ended up on loopback.
   The step clears it (empty, `0.0.0.0` fallback when the build refuses an empty
