@@ -69,7 +69,10 @@ else
     _fw_lock_acquire "$LK" "mine" 60
     assert_eq "a LIVE owner is not displaced by old metadata" "$?" "1"
     assert_true "its lock directory is left in place" "$([ -d "$LK" ] && echo y)"
-    _fw_lock_release "$LK" "old"
+    # TEST cleanup, not a release: this shell never acquired that directory,
+    # and _fw_lock_release now (correctly) refuses to delete a lock it cannot
+    # prove it took. Tidying the fixture is the test's own business.
+    [ -d "$LK" ] && rm -rf "$LK"
 fi
 
 # ---- REAL CONCURRENCY: two processes, one lock -------------------------

@@ -92,6 +92,7 @@ for f in \
     "$TESTS_DIR"/firewall/watch_lifecycle_test.sh \
     "$TESTS_DIR"/firewall/lock_test.sh \
     "$TESTS_DIR"/firewall/lock_lifecycle_test.sh \
+    "$TESTS_DIR"/firewall/lock_acquire_test.sh \
     "$TESTS_DIR"/firewall/lock_ownership_test.sh \
     "$TESTS_DIR"/firewall/lock_pause_test.sh \
     "$TESTS_DIR"/firewall/watchdog_script_test.sh \

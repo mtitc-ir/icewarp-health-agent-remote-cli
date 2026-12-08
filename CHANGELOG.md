@@ -5,6 +5,34 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (a token on disk is not ownership)
+
+- **Acquisition accepted a matching token as proof of ownership.** In both the
+  flock and mkdir paths, `_fw_lock_acquire` read the owner record, compared its
+  token and returned 2 - "already held by this execution" - WITHOUT the kernel
+  or mkdir having granted anything. `_fw_watch_claim` treats 0 and 2 as "the
+  slot is mine", so a stale line left by an earlier release, or a pid reused
+  by another process, was enough to start a second configure attempt beside the
+  one that really holds the lock. rc 2 is now emitted from exactly one place:
+  the in-process registry, consulted before any file is opened. A refused
+  flock and an existing mkdir DIRECTORY both fail closed with rc 1, whatever
+  the record says.
+- **Release deleted a lock directory on a matching token.** `_fw_lock_release`
+  removed a mkdir lock whose owner record named its token even when it had no
+  registry entry - i.e. when it had never acquired it. It now removes only what
+  this process proved it took; anything else reports "not ours" and touches
+  nothing. A regular-file flock target is still never unlinked.
+- **The watchdog tracks its own ownership.** `LOCK_HELD` is set by a successful
+  acquisition and cleared by the release; `lock_release` removes its directory
+  only when `LOCK_HELD` is set AND the record still names its token, and rc 2
+  ("already mine") also comes only from that in-process fact. `finish` only
+  reports a release it could have performed.
+- **`_fw_watch_claim` and `_fw_watch_arm` re-prove rc 2** against the registry
+  before accepting the slot, so even a future disk-token shortcut cannot turn
+  "a line in the file spells our name" into a claimed lock.
+- Test fixtures that used a release to delete a directory they never acquired
+  now tidy up themselves, and the watchdog suite acquires before releasing.
+
 ### Fixed (owner record validation and the proc-path seam)
 
 - **The liveness seam was an ENVIRONMENT VARIABLE.** `FW_PROC_ROOT` was read as
@@ -74,6 +102,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- `tests/firewall/lock_acquire_test.sh` - 59 cases: registry-backed
+  re-entry; a matching token with a missing pid, a missing or malformed
+  timestamp, an extra field, a foreign LIVE pid and a reaped pid, all of which
+  must fail closed and leave the directory alone; a release with a matching
+  disk token but no registered ownership; normal release; a refused flock with
+  a matching token whose persistent FILE must stay byte-identical; a granted
+  flock that must still succeed; the watchdog's own acquisition, release and
+  the `_fw_watch_claim` path that must not accept an unproven rc 2.
 - `tests/firewall/lock_ownership_test.sh` - 186 cases, run against BOTH the
   main implementation and the generated watchdog (their guidance must be
   identical after the line prefix is stripped). The guidance matrix covers a

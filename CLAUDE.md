@@ -340,10 +340,8 @@ transaction. The rules below are invariants, not preferences.
 - **Config writes are atomic and read back.** `_fw_atomic_write` writes a
   sibling temp, re-reads the value, renames, re-reads again; any failure
   restores the original `csf.conf` and aborts **before** `csf -r`.
-- **`csf.allow` is opt-in.** It grants an address access to EVERY port,
-  which is wider than a lockout guard needs, so it is offered with that
-  consequence stated and applied only on an explicit `y`. The SSH ports in
-  `TCP_IN` are the default guard.
+- **`csf.allow` is opt-in** (an explicit `y` only): it opens EVERY port to
+  that address. The SSH ports in `TCP_IN` are the default guard.
 - **Peer detection refuses to guess.** Bracketed IPv6 is unwrapped; with more
   than one established SSH session the function returns nothing and the
   operator is asked. Every candidate passes `_is_ip_addr` first.
@@ -378,13 +376,14 @@ transaction. The rules below are invariants, not preferences.
   persistent lock file and is released when the holder dies, which also removes
   stale-lock recovery. `mkdir` remains as an atomic fallback, and the lock
   records token, pid and start time. Only the owner may release it.
-- **A lock is re-entrant for its OWN execution, and the lock file is
-  APPEND-opened.** `configure_csf` takes the slot and then arms the watchdog on
-  the same `active.lock`; opening it with `>` truncated the owner line of a lock
-  the same run already held, and the failed `flock` then aborted the run as
-  "another execution". Re-entry is now answered from an in-process registry
-  BEFORE any file is opened, the identity is written only after the kernel
-  grant, and an EMPTY owner line means "held, identity unknown" - never "free".
+- **A lock is re-entrant only through the in-process registry.** `configure_csf`
+  takes the slot and then arms the watchdog on the same `active.lock`; `>` used
+  to truncate the owner line of a lock the run already held. Re-entry is
+  answered from a registry BEFORE any file is opened, the identity is written
+  only after the kernel grant, and an EMPTY line means "held, unknown" - never
+  "free". **A token ON DISK is a NAME, not a fact**: rc 2 ("already mine") comes
+  only from that registry, acquisition never trusts a matching record, and a
+  release removes only what this process proved it took.
 - **Two lock kinds, and only one of them is ever removed.**
   | primitive | `active.lock` / `restore.lock` is | released by | ever unlinked? |
   |---|---|---|---|

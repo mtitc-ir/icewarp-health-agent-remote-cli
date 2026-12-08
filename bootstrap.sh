@@ -6741,7 +6741,15 @@ _fw_lock_held_by_me() {
 #   operator, who is shown the primitive-specific procedure (see
 #   _fw_lock_recovery_hint).
 #
-# rc 0 acquired, 1 held by another live owner, 2 already held by THIS token.
+# rc 0 acquired by THIS shell now; 1 not available to it (a foreign holder, or
+# an owner record that cannot prove otherwise); 2 already held by THIS shell.
+#
+# rc 2 COMES FROM EXACTLY ONE PLACE: the in-process registry below, which is
+# consulted BEFORE any file is opened. A token read back from the lock file is
+# NOT ownership evidence and never produces 2. Pid reuse after a crash and a
+# stale owner line left by an earlier release both make a FOREIGN lock look
+# like "ours" - and _fw_watch_claim treats 0 and 2 as "the slot is mine", so a
+# guess here would let two configure attempts run at once.
 _fw_lock_acquire() {
     # $3 is accepted for call-site compatibility only. No age bound exists:
     # age never authorises touching another execution's lock.
@@ -6778,12 +6786,15 @@ _fw_lock_acquire() {
             return 0
         fi
         exec {_fd}>&- 2>/dev/null || true
-        # The kernel refused it, so somebody holds it. An EMPTY owner line is
-        # "held, identity unknown", NOT "free": report it as held.
-        _own="$(_fw_lock_owner "${_lf}")"
-        _otok=""
-        [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
-        [[ "${_otok}" == "${_tok}" ]] && return 2
+        # THE KERNEL REFUSED IT, and that is the whole decision: another open
+        # file description holds the lock RIGHT NOW. A token read back from the
+        # file cannot override the kernel - if this shell held the lock, the
+        # registry above would have answered before the descriptor was opened.
+        # A matching line here is a STALE one (left by an earlier release) or
+        # belongs to another process that reused our pid, so it is reported as
+        # held, never as "already ours".
+        FW_LOCK_BLOCKED="${_lf}"
+        FW_LOCK_WHY="held by another process (the kernel refused the lock)"
         return 1
     fi
 
@@ -6804,7 +6815,10 @@ _fw_lock_acquire() {
         _otok=""; _opid=""; _ostart=""
         [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
 
-        [[ "${_otok}" == "${_tok}" ]] && return 2
+        # NO TOKEN SHORTCUT HERE EITHER. The directory exists, so mkdir - the
+        # atomic primitive - refused us; a line inside it that happens to name
+        # our token proves nothing (see the header). Re-entry is the registry's
+        # answer and was already handled above.
 
         if [[ -z "${_otok}" ]]; then
             # A holder may be mid-acquire. Wait briefly, then give up:
@@ -6999,9 +7013,11 @@ _fw_lock_recovery_hint() {
 
 # _fw_lock_release <lockpath> <token> - release ONLY what this shell acquired.
 #
-# rc 0 released (or nothing to release), 1 the token is not the one holding it.
+# rc 0 released (or there was nothing of ours to release), 1 this shell does
+# NOT hold that path and NOTHING was touched. The token argument can only
+# narrow a release the registry already authorises; it never widens one.
 _fw_lock_release() {
-    local _lf="$1" _tok="$2" _own="" _otok="" _opid="" _ostart="" _fd=""
+    local _lf="$1" _tok="$2" _fd=""
     [[ -n "${_lf}" ]] || return 0
 
     # ---- held through a registered descriptor ---------------------------
@@ -7028,21 +7044,15 @@ _fw_lock_release() {
         return 0
     fi
 
-    # ---- not held through a descriptor ----------------------------------
-    # A REGULAR FILE here is a flock target owned by another process. It is
-    # never removed - not even when empty, and not to "resolve contention" -
-    # and the attempt is REPORTED as not-ours rather than silently "done".
+    # ---- NOT held by this shell: NOTHING may be removed ------------------
+    # The token in the owner record is NOT ownership evidence. Pid reuse, a
+    # stale line left behind by an earlier release, and a hand-edited record
+    # can all spell our token, and removing the directory on that basis hands
+    # a lock somebody else holds to the next process. A REGULAR FILE is a
+    # flock target and is never unlinked at all. So: report not-ours, touch
+    # nothing, and leave the decision where it belongs - with an operator.
     [[ -e "${_lf}" ]] || return 0
-    [[ -d "${_lf}" ]] || return 1
-
-    _own="$(_fw_lock_owner "${_lf}")"
-    _otok=""
-    [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
-    # An empty owner line is NOT a free lock: leave it for its owner.
-    [[ -z "${_otok}" ]] && return 1
-    [[ -n "${_tok}" && "${_otok}" != "${_tok}" ]] && return 1
-    rm -rf "${_lf}" 2>/dev/null
-    return 0
+    return 1
 }
 
 # _fw_watch_live_elsewhere - the first execution directory whose watcher is
@@ -7102,6 +7112,7 @@ _fw_watch_reap() {
 # avoid.
 _fw_watch_arm() {
     local _snap="$1" _timeout="${2:-120}" _id="${3:-}" _root="" _dir="" _token="" _script=""
+    local _lrc=0 _ok=0
     local _unit="" _mode="" _out=""
 
     _root="$(_fw_watch_root)"
@@ -7110,18 +7121,22 @@ _fw_watch_arm() {
     # ---- one configure attempt at a time ---------------------------------
     # Two concurrent attempts would both snapshot, both write csf.conf and
     # both reload. The loser here is turned away BEFORE it touches anything.
-    _fw_lock_acquire "${_root}/active.lock" "arm-$$" 900
-    case $? in
-        0|2) : ;;
-        *)
-            add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
-            [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
-            add_output_line "[INFO] No lock is ever removed automatically: what you may do"
-            add_output_line "[INFO] is decided by the primitive and by the owner's state."
-            _fw_lock_recovery_hint "${_root}/active.lock"
-            return 1
-            ;;
-    esac
+    _fw_lock_acquire "${_root}/active.lock" "arm-$$" 900 || _lrc=$?
+    # rc 0: granted to this shell now. rc 2: this shell ALREADY holds it - an
+    # answer that comes only from the in-process registry, but it is re-proved
+    # here, so no future disk-token shortcut can turn "a line in the file
+    # spells our name" into a claimed slot.
+    _ok=0
+    (( _lrc == 0 )) && _ok=1
+    (( _lrc == 2 )) && _fw_lock_held_by_me "${_root}/active.lock" && _ok=1
+    if (( _ok == 0 )); then
+        add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
+        [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
+        add_output_line "[INFO] No lock is ever removed automatically: what you may do"
+        add_output_line "[INFO] is decided by the primitive and by the owner's state."
+        _fw_lock_recovery_hint "${_root}/active.lock"
+        return 1
+    fi
 
     # NO SECOND WATCHDOG ON THE SAME HOST. Separate directories satisfy
     # "no new execution may overwrite another one's state", but not "no new
@@ -7336,8 +7351,19 @@ lock_hint() {
 # the kernel granted the lock, so it can never describe a lock nobody holds.
 # The file is never deleted: unlinking a flock target is how the same lock
 # ends up held by two processes.
+#
+# LOCK_HELD is THIS PROCESS'S PROOF that it took the lock, set only by a
+# successful acquisition and cleared by lock_release. rc 2 ("already mine")
+# comes from it and from nowhere else: a token read back from the owner record
+# is a NAME, not a fact - a previous holder, a reused pid or a hand-edited
+# record can all spell ours, and acting on that would let this process restore
+# beside the process that really holds the rollback lock.
+LOCK_HELD=0
+
 lock_acquire() {
     local own otok opid ostart now age tries=0 empty=0 fd="" lst=0
+    # Already held by THIS process: answerable without reading anything.
+    [ "${LOCK_HELD}" -eq 1 ] && return 2
     if command -v flock >/dev/null 2>&1; then
         # APPEND, never truncate: a FAILED attempt must leave the current
         # holder's identity readable instead of wiping it.
@@ -7346,16 +7372,15 @@ lock_acquire() {
             printf '%s %s %s\n' "${token}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
                 > "${lock}" 2>/dev/null
             LOCK_FD="${fd}"
+            LOCK_HELD=1
             return 0
         fi
         exec {fd}>&- 2>/dev/null || true
-        own="$(lock_owner)"; otok=""
-        [ -n "${own}" ] && set -- ${own} && otok="$1"
-        if [ "${otok}" = "${token}" ]; then
-            log "this execution already holds the rollback lock - standing down"
-            return 2
-        fi
-        log "rollback lock held by a live process - standing down"
+        # THE KERNEL REFUSED IT, and nothing in the file can overrule that:
+        # if this process held the lock, LOCK_HELD would have answered above.
+        # A matching token here is a stale line or another process's reused
+        # pid, so it is reported as held - never as "already ours".
+        log "rollback lock held by another process (the kernel refused it) - standing down"
         return 1
     fi
 
@@ -7363,15 +7388,16 @@ lock_acquire() {
         if mkdir "${lock}" 2>/dev/null; then
             printf '%s %s %s\n' "${token}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
                 > "${lock}/owner" 2>/dev/null
+            LOCK_HELD=1
             return 0
         fi
         own="$(lock_owner)"; otok=""; opid=""; ostart=""
         # read, not "set --": a tampered record must not be glob-expanded.
         if [ -n "${own}" ]; then read -r otok opid ostart <<< "${own}" || true; fi
-        if [ "${otok}" = "${token}" ]; then
-            log "this execution already holds the rollback lock - standing down"
-            return 2
-        fi
+        # NO TOKEN SHORTCUT. mkdir - the atomic primitive - refused us, so the
+        # directory belongs to somebody else; a line inside it that spells our
+        # token proves nothing (see LOCK_HELD above). Re-entry was answered
+        # before this loop was ever entered.
         # "Directory exists, owner not yet written": give it a short grace
         # period, then FAIL CLOSED rather than guess.
         if [ -z "${otok}" ]; then
@@ -7421,18 +7447,29 @@ lock_acquire() {
     return 1
 }
 
-# Release only OUR hold: the flock is dropped by closing our descriptor, and
-# the identity line is cleared only when it still names this token.
+# Release only OUR hold. The flock is dropped by closing our descriptor, and
+# the DIRECTORY is removed only when THIS PROCESS took it - LOCK_HELD - and the
+# record still names its token. A matching token alone is permission to NOTHING:
+# it is a name that a previous holder, a reused pid or a hand-edited record can
+# spell just as easily.
 lock_release() {
-    local own otok=""
+    local own="" otok=""
     if [ -n "${LOCK_FD:-}" ]; then
         flock -u "${LOCK_FD}" 2>/dev/null || true
         exec {LOCK_FD}>&- 2>/dev/null || true
         LOCK_FD=""
+        LOCK_HELD=0
         return 0
     fi
-    # ---- nothing on disk: nothing to release, and that is not an error ---
-    [ -e "${lock}" ] || return 0
+    # ---- nothing acquired by THIS process --------------------------------
+    # Nothing on disk means there is nothing to release, and that is not an
+    # error. A lock that EXISTS is somebody else's (or a name we cannot prove
+    # we created), so the attempt is reported as not-ours and nothing is
+    # touched - a matching token included.
+    if [ "${LOCK_HELD}" -ne 1 ]; then
+        [ -e "${lock}" ] || return 0
+        return 1
+    fi
 
     # ---- a REGULAR FILE is a flock target we do not hold -----------------
     # It is never unlinked (that would let the next process lock a fresh
@@ -7441,15 +7478,13 @@ lock_release() {
     [ -d "${lock}" ] || return 1
 
     own="$(lock_owner)"
-    [ -n "${own}" ] && set -- ${own} && otok="$1"
-    # Held with no identity recorded: not ours, so it is left untouched.
-    [ -n "${otok}" ] || return 1
-    if [ "${otok}" = "${token}" ]; then
-        rm -rf "${lock}" 2>/dev/null
-        return 0
-    fi
-    # Held by ANOTHER execution: never removed, and never reported as done.
-    return 1
+    if [ -n "${own}" ]; then read -r otok _ <<< "${own}" || true; fi
+    # The record must still name this execution; otherwise the lock is no
+    # longer ours and is left exactly where it is.
+    [ "${otok}" = "${token}" ] || return 1
+    rm -rf "${lock}" 2>/dev/null
+    LOCK_HELD=0
+    return 0
 }
 
 # finish - mark this execution concluded and drop OUR lock.
@@ -7460,7 +7495,12 @@ lock_release() {
 # The reason is logged so a lock left behind stays diagnosable.
 finish() {
     : > "${state}/ended" 2>/dev/null
-    lock_release || log "note: the rollback lock was not released by this process"
+    # Only report a release the process could have performed: a run that never
+    # took the lock (confirmed in time, already restored) has nothing to drop,
+    # and saying otherwise would turn a clean standdown into a scary note.
+    if [ -n "${LOCK_FD:-}" ] || [ "${LOCK_HELD}" -eq 1 ]; then
+        lock_release || log "note: the rollback lock was not released by this process"
+    fi
     return 0
 }
 
@@ -8434,25 +8474,29 @@ _csf_lfd_enable() {
 # one is rejected here, before it can snapshot over the first one's state,
 # write csf.conf or reload the firewall.
 _fw_watch_claim() {
-    local _id="$1" _root="" _rc=0
+    local _id="$1" _root="" _rc=0 _ok=0
     [[ -n "${_id}" ]] || return 1
     _root="$(_fw_watch_root)"
     mkdir -p "${_root}" 2>/dev/null || return 1
 
     _fw_lock_acquire "${_root}/active.lock" "arm-$$" 900 || _rc=$?
-    case "${_rc}" in
-        0|2) : ;;
-        *)
-            add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
-            [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
-            add_output_line "[INFO] No lock is ever removed automatically: what you may do"
-            add_output_line "[INFO] is decided by the primitive and by the owner's state."
-            _fw_lock_recovery_hint "${_root}/active.lock"
-            # Do NOT touch active.id: it belongs to the execution that really
-            # owns the slot, and this process does not.
-            return 1
-            ;;
-    esac
+    # rc 2 must be EVIDENCE, not a word in a file: it is accepted only when the
+    # in-process registry confirms that this shell still holds the slot. The
+    # registry is what makes claim-then-arm legitimate; the on-disk token never
+    # does.
+    _ok=0
+    (( _rc == 0 )) && _ok=1
+    (( _rc == 2 )) && _fw_lock_held_by_me "${_root}/active.lock" && _ok=1
+    if (( _ok == 0 )); then
+        add_output_line "[FAIL] Another Configure CSF run is still active or a lock was left behind:"
+        [[ -n "${FW_LOCK_WHY:-}" ]] && add_output_line "[INFO]   ${FW_LOCK_WHY}"
+        add_output_line "[INFO] No lock is ever removed automatically: what you may do"
+        add_output_line "[INFO] is decided by the primitive and by the owner's state."
+        _fw_lock_recovery_hint "${_root}/active.lock"
+        # Do NOT touch active.id: it belongs to the execution that really
+        # owns the slot, and this process does not.
+        return 1
+    fi
 
     # THE SLOT IS OURS, so any active.id still on disk belongs to an execution
     # that no longer holds it. Replacing it recovers a stale pointer WITHOUT

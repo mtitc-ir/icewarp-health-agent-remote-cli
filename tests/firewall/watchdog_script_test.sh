@@ -59,23 +59,32 @@ assert_true "the watchdog's function prefix was extracted" \
     "$([ -s "$LIB" ] && echo y)"
 assert_ok "the extracted prefix parses" "$(bash -n "$LIB" 2>/dev/null; echo $?)"
 
-# wd_release <state-dir> <token> - call the GENERATED lock_release, print rc.
+# wd_release <state-dir> <token> [acquire] - call the GENERATED lock_release
+# and print its rc. With "acquire" the SAME process takes the lock first,
+# which is the only thing that authorises a release now.
 wd_release() {
     (
         set +u
         . "$LIB" "$SANDBOX/snap" "$1" "$2" 900 >/dev/null 2>&1
+        [ "${3:-}" = "acquire" ] && lock_acquire >/dev/null 2>&1
         lock_release
         echo "$?"
     )
 }
 
-# ---- owner release (mkdir fallback) -------------------------------------
+# ---- owner release: acquire, then release, in the SAME process -----------
 ST="$SANDBOX/st/owner"; mkdir -p "$ST"
-LOCK="$SANDBOX/st/restore.lock"; rm -rf "$LOCK"; mkdir -p "$LOCK"
-printf 'mine %s %s\n' "$$" "$(date +%s)" > "$LOCK/owner"
-assert_eq "the owner releases its own directory lock" \
-    "$(wd_release "$ST" "mine")" "0"
+LOCK="$SANDBOX/st/restore.lock"; rm -rf "$LOCK"
+assert_eq "the acquirer releases its own directory lock" \
+    "$(wd_release "$ST" "mine" acquire)" "0"
 assert_true "the released directory is gone" "$([ ! -e "$LOCK" ] && echo y)"
+
+# ---- a hand-planted record is NOT ownership, even with the same token ----
+rm -rf "$LOCK"; mkdir -p "$LOCK"
+printf 'mine %s %s\n' "$$" "$(date +%s)" > "$LOCK/owner"
+assert_eq "a matching token WITHOUT acquisition reports failure" \
+    "$(wd_release "$ST" "mine")" "1"
+assert_true "and that directory is left untouched" "$([ -d "$LOCK" ] && echo y)"
 
 # ---- NON-owner release ---------------------------------------------------
 rm -rf "$LOCK"; mkdir -p "$LOCK"
