@@ -24,7 +24,7 @@ mkdir -p "$SANDBOX/agent/fw/watch"
 # ---- who holds it -------------------------------------------------------
 _fw_lock_acquire "$LK" "first" 900
 assert_ok "a free lock can be taken" "$?"
-assert_true "the owner is recorded" "$(_fw_lock_owner "$LK" | grep -c first)"
+assert_eq "the owner is recorded" "$(_fw_lock_owner "$LK" | grep -c first)" "1"
 
 _fw_lock_acquire "$LK" "second" 900
 assert_eq "a live owner is not stolen" "$?" "1"
@@ -59,7 +59,7 @@ else
     assert_eq "a lock left by a crashed run is NOT taken over automatically" "$?" "1"
     assert_true "the stale lock is preserved for the operator" "$([ -d "$LK" ] && echo y)"
     assert_eq "its owner record is untouched" "$(head -n 1 "$LK/owner")" "ghost 999999 1700000000"
-    assert_true "the reason names the dead pid" "$(printf '%s' "$FW_LOCK_WHY" | grep -c 'GONE')"
+    assert_eq "the reason names the dead pid" "$(printf '%s' "$FW_LOCK_WHY" | grep -c 'GONE')" "1"
     rm -rf "$LK"
 
     # Age alone must NOT authorise a takeover: the owner here is ALIVE, so

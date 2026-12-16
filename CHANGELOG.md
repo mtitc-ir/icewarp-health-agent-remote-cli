@@ -5,6 +5,49 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (release re-checks ownership in the mkdir fallback)
+
+- **Release deleted a mkdir lock that had been re-created by another
+  process.** `_fw_lock_release` trusted the in-process registry alone: that
+  proves this process acquired the path ONCE, not that the directory there
+  now is still the one it created. If the directory was removed and
+  re-created by somebody else, the release deleted the FOREIGN lock, after
+  which a third process could take it while the second still believed it
+  held it. The registry entry is now only the first condition: the on-disk
+  owner record must still name this process's token, exactly as the
+  generated watchdog already required of its own lock. A mismatch forgets
+  the stale hold and reports not-ours instead of success.
+  Tests: `tests/firewall/lock_acquire_test.sh` [13] removes the directory,
+  recreates it with a foreign record, and asserts the release refuses,
+  preserves the directory and leaves the record untouched.
+- **The ownership check and the delete were not atomic together.**
+  `_fw_lock_release` read the owner record and then ran `rm -rf`, so a
+  directory replaced in that window was still deleted. The release now
+  renames the directory to a private name FIRST (rename(2) is atomic),
+  verifies the owner there, and deletes only that private name; a directory
+  that turns out to be somebody else's is renamed back, never deleted.
+  Tests: the [race] case forces the interleaving by wrapping
+  `_fw_lock_owner` (no sleeps) and fails against the previous
+  implementation.
+- **The generated watchdog had the same non-atomic release.** Its
+  `lock_release` read `restore.lock`'s owner record and then ran `rm -rf`.
+  It now uses the same rename-first sequence with an exclusively reserved
+  private name, and `lock_owner` takes the path as an argument instead of
+  always reading the shared lock. Tests: `tests/firewall/lock_acquire_test.sh`
+  [w-race], [w-collide] and [w-foreign].
+- **A rename-back could still replace a lock acquired meanwhile.** The
+  availability check and the rename were separate steps, and rename(2)
+  replaces an existing EMPTY directory, so a process that acquired the path
+  in between lost its fresh lock. A foreign lock is no longer renamed back.
+  The release also reads the record BEFORE moving anything and refuses in
+  place when it does not name this process, so a foreign lock is normally
+  not even displaced. A replacement during the rename itself is re-occupied
+  with mkdir (atomic, no-replace) and its record is put back; only when the
+  path is already held again is it parked under the private name and
+  reported. This is best effort, not a guarantee: no POSIX path operation
+  can compare and remove atomically. Tests: `[13]`, `[w-foreign]`, `[race]`,
+  `[w-race]`, `[restore-race]` and `[w-restore-race]`.
+
 ### Fixed (a token on disk is not ownership)
 
 - **Acquisition accepted a matching token as proof of ownership.** In both the

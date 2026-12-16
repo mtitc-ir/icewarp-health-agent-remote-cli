@@ -30,15 +30,15 @@ LK="$ROOT/active.lock"
 # ---------------------------------------------------------------- 1. first
 _fw_lock_acquire "$LK" "exec-one" 900
 assert_ok "the first acquisition of a free lock succeeds" "$?"
-assert_true "the owner line names this execution" \
-    "$(_fw_lock_owner "$LK" | grep -c 'exec-one')"
+assert_eq "the owner line names this execution" \
+    "$(_fw_lock_owner "$LK" | grep -c 'exec-one')" "1"
 
 # ------------------------------------------------- 2. SAME execution, again
 # This is the exact shape of claim-then-arm.
 _fw_lock_acquire "$LK" "exec-one" 900
 assert_eq "a second acquisition by the SAME execution is recognised" "$?" "2"
-assert_true "the owner line still names this execution after re-entry" \
-    "$(_fw_lock_owner "$LK" | grep -c 'exec-one')"
+assert_eq "the owner line still names this execution after re-entry" \
+    "$(_fw_lock_owner "$LK" | grep -c 'exec-one')" "1"
 _fw_lock_release "$LK" "exec-one"
 assert_ok "the owner releases cleanly" "$?"
 
@@ -57,7 +57,7 @@ _fw_lock_release "$(_fw_watch_root)/active.lock" "arm-$$" >/dev/null 2>&1 || tru
 _fw_lock_acquire "$LK" "exec-A" 900
 _fw_lock_acquire "$LK" "exec-B" 900
 assert_eq "a different execution is rejected" "$?" "1"
-assert_true "the holder was not displaced" "$(_fw_lock_owner "$LK" | grep -c 'exec-A')"
+assert_eq "the holder was not displaced" "$(_fw_lock_owner "$LK" | grep -c 'exec-A')" "1"
 _fw_lock_release "$LK" "exec-A"
 
 # ------------------------------------ 5. a FAILED acquisition does not truncate

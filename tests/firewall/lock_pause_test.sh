@@ -77,6 +77,11 @@ echo "$?" > "$3"
 TRY
 
 # start_holder <impl> <lock> <token> <ready> <secs>
+# Sets HOLDER_PID as well as echoing the pid: the caller that needs to WAIT
+# must invoke it without a command substitution, or the holder would be a
+# child of the subshell and "wait" would return at once (the holder then
+# races the assertions that follow).
+HOLDER_PID=""
 start_holder() {
     local impl="$1" lock="$2" tok="$3" ready="$4" flag="$5" st=""
     st="$(dirname "$lock")/st"
@@ -88,6 +93,7 @@ start_holder() {
         READY="$ready" FLAG="$flag" \
         bash "$SANDBOX/hold_wd.sh" >/dev/null 2>&1 &
     fi
+    HOLDER_PID=$!
     echo $!
 }
 
@@ -122,7 +128,10 @@ run_pause_case() {
     : > "$ready.tmp"; rm -f "$ready"
 
     local pid
-    pid="$(start_holder "$impl" "$lock" "tok-owner" "$ready" "$base/flag")"
+    # NOT in a command substitution: the holder must stay a child of THIS
+    # shell so that "wait" below really waits for its release.
+    start_holder "$impl" "$lock" "tok-owner" "$ready" "$base/flag" >/dev/null
+    pid="$HOLDER_PID"
     assert_eq "[$impl] the holder acquired the lock" "$(wait_ready "$ready")" "0"
     # -e, not -d: on a host WITH flock the same lock is a regular FILE. The
     # case is about exclusion and ownership, not about the primitive.
@@ -153,8 +162,9 @@ run_pause_case() {
     # Resume: the owner finishes and releases, and only then may another take it.
     kill -CONT "$pid" 2>/dev/null
     : > "$base/flag"
+    # A real wait now that the holder is our child: it returns when the
+    # release has completed, with no timing assumption.
     wait "$pid" 2>/dev/null
-    sleep 0.3
     # Primitive-aware: the fallback DIRECTORY disappears on release, while the
     # flock FILE must SURVIVE - unlinking it is what breaks exclusion.
     if [ "$prim" = "dir" ]; then

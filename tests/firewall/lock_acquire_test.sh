@@ -239,6 +239,210 @@ assert_true "[12] and the registry still holds the slot" "$(_fw_lock_held_by_me 
 _fw_lock_release "$CR/active.lock" "arm-$$"
 AGENT_DIR="$OLD_AGENT"
 
+# ------------------------- 13. the registry proves a PAST acquisition only
+# The registry says this process took <path> ONCE. It does not say the
+# directory at <path> now is still the one it created: if it was removed and
+# re-created by somebody else, deleting it would hand that other process's
+# lock away. The generated watchdog already refuses this; the main
+# implementation must too.
+# The private name is fixed from here on so the parked location can be asserted.
+PRIV=""
+_fw_release_name() { printf '%s' "${PRIV}"; }
+d="$ROOT/replaced-lock"
+fallback _fw_lock_acquire "$d" "mine-$$" 900
+assert_eq "[13] the lock is acquired first" "$?" "0"
+rm -rf "$d"
+mkdir -p "$d"
+printf 'foreign %s 1700000000\n' "$DEADPID" > "$d/owner"
+PRIV="$ROOT/replaced-private"
+_fw_lock_release "$d" "mine-$$"
+assert_eq "[13] a release refuses a directory it no longer owns" "$?" "1"
+assert_true "[13] the foreign lock is left exactly where it is" "$([ -d "$d" ] && echo y)"
+assert_eq "[13] with its record untouched" "$(cat "$d/owner")" "foreign $DEADPID 1700000000"
+assert_true "[13] and nothing was moved to the private path" "$([ ! -e "$PRIV" ] && echo y)"
+
+# ------------- 14. the ownership check and the delete are not atomic together
+# The release reads the owner record and THEN deletes the directory. If the
+# directory is replaced in that window, a token-only check deletes a lock it
+# does not own. The interleaving is FORCED, never timed: _fw_lock_owner is
+# wrapped so that, after answering with the record it read, it performs the
+# replacement before returning.
+d="$ROOT/race-lock"
+fallback _fw_lock_acquire "$d" "race-$$" 900
+assert_eq "[race] the lock is acquired first" "$?" "0"
+PRIV="$ROOT/race-private"
+
+_orig_lock_owner() {
+    local _f="$1"
+    [[ -f "${_f}" ]] && { head -n 1 "${_f}" 2>/dev/null; return 0; }
+    [[ -f "${_f}/owner" ]] && { head -n 1 "${_f}/owner" 2>/dev/null; return 0; }
+    return 0
+}
+_fw_lock_owner() {
+    local _out=""
+    _out="$(_orig_lock_owner "$1")"
+    # Only the SHARED path is replaced, and only once: the release reads its
+    # private name too, and a second replacement would corrupt the case.
+    if [[ -n "${RACE_TARGET:-}" && "$1" == "$d" ]]; then
+        RACE_TARGET=""
+        rm -rf "$d"; mkdir -p "$d"
+        printf 'foreign %s 1700000000\n' "${DEADPID}" > "$d/owner"
+    fi
+    printf '%s' "${_out}"
+}
+RACE_TARGET="$d"
+_fw_lock_release "$d" "race-$$"
+RACE_RC=$?
+RACE_TARGET=""
+assert_eq "[race] the release refuses after the replacement" "$RACE_RC" "1"
+assert_eq "[race] the displaced record is put back" \
+    "$(head -n 1 "$d/owner")" "foreign $DEADPID 1700000000"
+assert_true "[race] and the path is not left free" "$([ -d "$d" ] && echo y)"
+# ---------- 15. the private release path is RESERVED, never replaced ----------
+# mkdir on the private name is exclusive. If something already lives there,
+# the release must delete nothing at all - not the lock, not the private path.
+d="$ROOT/reserve-lock"
+fallback _fw_lock_acquire "$d" "res-$$" 900
+assert_eq "[reserve] the lock is acquired" "$?" "0"
+PRIV="$ROOT/reserve-private"; mkdir -p "$PRIV"; printf 'keep\n' > "$PRIV/keep"
+_fw_lock_release "$d" "res-$$"
+assert_eq "[reserve] a taken private path makes the release refuse" "$?" "1"
+assert_true "[reserve] the lock is preserved" "$([ -d "$d" ] && echo y)"
+assert_eq "[reserve] the private path is untouched" "$(cat "$PRIV/keep")" "keep"
+
+# ------ 16. a rename-back can never replace a lock acquired meanwhile ------
+# Process A moves its directory away, finds it foreign and (in the old code)
+# renames it back. Process B acquires the path in exactly that window: the
+# SECOND mv is wrapped so B mkdirs the path just before it runs. rename(2)
+# REPLACES an existing EMPTY directory, so the rename-back would destroy
+# B's fresh lock. A must never attempt it: B's directory stays empty and
+# A's foreign directory stays parked under the private name.
+d="$ROOT/restore-race"
+fallback _fw_lock_acquire "$d" "rr-$$" 900
+assert_eq "[restore-race] the lock is acquired" "$?" "0"
+PRIV="$ROOT/restore-private"; rm -rf "$PRIV"
+LOG_BUFFER=()
+MV_CALLS=0
+mv() {
+    MV_CALLS=$((MV_CALLS + 1))
+    # B completes its acquisition in the window between A's pre-check and
+    # the rename itself: the path looks free, so B's mkdir succeeds.
+    if [[ "${MV_CALLS}" -eq 1 && -n "${B_PATH:-}" ]]; then
+        rm -rf "${B_PATH}"; mkdir -p "${B_PATH}"
+        printf 'b-owner %s 1700000000\n' "${LIVE}" > "${B_PATH}/owner"
+        B_PATH=""
+    fi
+    command mv "$@"
+}
+B_PATH="$d"
+_fw_lock_release "$d" "rr-$$"
+RR_RC=$?
+unset -f mv
+assert_eq "[restore-race] the release refuses" "$RR_RC" "1"
+assert_eq "[restore-race] the displaced record is put back" \
+    "$(head -n 1 "$d/owner")" "b-owner $LIVE 1700000000"
+assert_true "[restore-race] and the path is not left free" "$([ -d "$d" ] && echo y)"
+assert_eq "[restore-race] the condition is reported" \
+    "$(printf '%s\n' "${LOG_BUFFER[@]:-}" | grep -c 'did not name this process')" "1"
+
+# ---------- 17. the watchdog release has the same guarantees ----------
+# Every case FORCES the mkdir fallback (a command() override hides flock),
+# so it behaves identically on a host that has util-linux flock.
+
+# [w-race] a replacement at the lock path during the release is preserved
+d="$ROOT/wd-race"; rm -rf "$d"; mkdir -p "$d"
+( set +u
+  . "$LIB" "$SANDBOX/snap" "$d/state" "wd-race" 900 >/dev/null 2>&1
+  command() { if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then return 1; fi; builtin command "$@"; }
+  lock_acquire >/dev/null 2>&1; echo "acq=$?"
+  unset -f command
+  eval "$(declare -f lock_owner | sed 's/^lock_owner/_wd_orig_owner/')"
+  lock_owner() {
+      local _out="" _t=""
+      _out="$(_wd_orig_owner "$@")"
+      if [ -n "${RACE_TARGET:-}" ] && [ "${1:-${lock}}" = "${lock}" ]; then
+          RACE_TARGET=""
+          rm -rf "${lock}"; mkdir -p "${lock}"
+          printf 'foreign %s 1700000000\n' "$DEADPID" > "${lock}/owner"
+      fi
+      printf '%s' "${_out}"
+  }
+  RACE_TARGET="${lock}"
+  lock_release; echo "rc=$?"
+) > "$SANDBOX/wd-race.out" 2>&1
+assert_eq "[w-race] the watchdog release refuses after the replacement" \
+    "$(grep -c '^rc=1$' "$SANDBOX/wd-race.out")" "1"
+assert_eq "[w-race] the displaced record is put back" \
+    "$(head -n 1 "$d/restore.lock/owner")" "foreign $DEADPID 1700000000"
+assert_true "[w-race] and the path is not left free" "$([ -d "$d/restore.lock" ] && echo y)"
+
+# [w-collide] a taken private path makes the watchdog release refuse
+d="$ROOT/wd-collide"; rm -rf "$d"; mkdir -p "$d"
+( set +u
+  . "$LIB" "$SANDBOX/snap" "$d/state" "wd-collide" 900 >/dev/null 2>&1
+  command() { if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then return 1; fi; builtin command "$@"; }
+  lock_acquire >/dev/null 2>&1; echo "acq=$?"
+  unset -f command
+  mkdir -p "$d/private"; printf 'keep\n' > "$d/private/keep"
+  release_name() { printf '%s' "$d/private"; }
+  lock_release; echo "rc=$?"
+) > "$SANDBOX/wd-collide.out" 2>&1
+assert_eq "[w-collide] the release refuses a taken private path" \
+    "$(grep -c '^rc=1$' "$SANDBOX/wd-collide.out")" "1"
+assert_true "[w-collide] the lock is preserved" "$([ -d "$d/restore.lock" ] && echo y)"
+assert_eq "[w-collide] the private path is untouched" "$(cat "$d/private/keep")" "keep"
+
+# [w-foreign] a record that is no longer ours is never deleted
+d="$ROOT/wd-foreign"; rm -rf "$d"; mkdir -p "$d"
+( set +u
+  . "$LIB" "$SANDBOX/snap" "$d/state" "wd-foreign" 900 >/dev/null 2>&1
+  command() { if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then return 1; fi; builtin command "$@"; }
+  lock_acquire >/dev/null 2>&1; echo "acq=$?"
+  unset -f command
+  printf 'foreign %s 1700000000\n' "$DEADPID" > "${lock}/owner"
+  lock_release; echo "rc=$?"
+) > "$SANDBOX/wd-foreign.out" 2>&1
+assert_eq "[w-foreign] the release refuses a foreign record" \
+    "$(grep -c '^rc=1$' "$SANDBOX/wd-foreign.out")" "1"
+assert_true "[w-foreign] the foreign lock is left exactly where it is" "$([ -d "$d/restore.lock" ] && echo y)"
+assert_eq "[w-foreign] with its record untouched" \
+    "$(head -n 1 "$d/restore.lock/owner")" "foreign $DEADPID 1700000000"
+PARKED="$(ls -d "$d"/restore.lock.releasing.* 2>/dev/null | head -n 1)"
+assert_true "[w-foreign] and nothing was moved to a private path" "$([ -z "${PARKED}" ] && echo y)"
+
+# [w-restore-race] the watchdog never renames a foreign lock back over a
+# lock acquired meanwhile (the second mv would be that rename-back).
+d="$ROOT/wd-rr"; rm -rf "$d"; mkdir -p "$d"
+( set +u
+  . "$LIB" "$SANDBOX/snap" "$d/state" "wd-rr" 900 >/dev/null 2>&1
+  command() { if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then return 1; fi; builtin command "$@"; }
+  lock_acquire >/dev/null 2>&1; echo "acq=$?"
+  unset -f command
+  mv_calls=0
+  mv() {
+      mv_calls=$((mv_calls + 1))
+      if [ "${mv_calls}" -eq 1 ] && [ -n "${B_PATH:-}" ]; then
+          rm -rf "${B_PATH}"; mkdir -p "${B_PATH}"
+          printf 'foreign %s 1700000000\n' "$DEADPID" > "${B_PATH}/owner"
+          B_PATH=""
+      fi
+      command mv "$@"
+  }
+  B_PATH="${lock}"
+  lock_release; echo "rc=$?"
+  unset -f mv
+) > "$SANDBOX/wd-rr.out" 2>&1
+assert_eq "[w-restore-race] the release refuses" "$(grep -c '^rc=1$' "$SANDBOX/wd-rr.out")" "1"
+assert_eq "[w-restore-race] the displaced record is put back" \
+    "$(head -n 1 "$d/restore.lock/owner")" "foreign $DEADPID 1700000000"
+assert_true "[w-restore-race] and the path is not left free" "$([ -d "$d/restore.lock" ] && echo y)"
+PARKED="$(ls -d "$d"/restore.lock.releasing.* 2>/dev/null | head -n 1)"
+assert_true "[w-restore-race] with no private leftover" "$([ -z "${PARKED}" ] && echo y)"
+
+_fw_lock_owner() { _orig_lock_owner "$@"; }
+unset -f _orig_lock_owner
+unset -f _fw_release_name
+
 sandbox_destroy
 suite_end
 exit $?

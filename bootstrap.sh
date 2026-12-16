@@ -7011,6 +7011,14 @@ _fw_lock_recovery_hint() {
     return 0
 }
 
+# _fw_release_name <lockpath> - the PRIVATE name a release reserves.
+# A function, not inline text, so a test can force a collision by overriding
+# it - the same seam convention as _fw_lock_owner, and never an
+# environment variable that could change production behaviour.
+_fw_release_name() {
+    printf '%s.releasing.%s.%s%s' "$1" "$$" "${RANDOM}" "${RANDOM}"
+}
+
 # _fw_lock_release <lockpath> <token> - release ONLY what this shell acquired.
 #
 # rc 0 released (or there was nothing of ours to release), 1 this shell does
@@ -7033,8 +7041,73 @@ _fw_lock_release() {
             exec {_fd}>&- 2>/dev/null || true
         elif [[ -d "${_lf}" ]]; then
             # mkdir fallback: the DIRECTORY is the lock, so removing it is
-            # the release. Only reached for a directory this shell owns.
-            rm -rf "${_lf}" 2>/dev/null || true
+            # the release - but ONLY the directory this process took.
+            #
+            # A check followed by "rm -rf" is a TOCTOU: the path can be
+            # replaced in between, and the delete then destroys the NEW
+            # owner's lock. So the directory is RENAMED first (rename(2) is
+            # atomic): once it carries a private name, nobody can replace
+            # what is being inspected, and the original path is either free
+            # or belongs to somebody new. The private name is RESERVED with
+            # mkdir, which is exclusive, so the rename cannot replace an
+            # object somebody else created there. Only that private name is
+            # ever deleted, and only after its record proved it is ours.
+            local _own="" _otok="" _rel=""
+            # BEFORE MOVING ANYTHING: does the record still name this
+            # process? If not, the directory is not ours to move - moving it
+            # would free the path while its owner still believes it holds the
+            # lock, and the next process would acquire it too. Leave it
+            # exactly where it is.
+            _own="$(_fw_lock_owner "${_lf}")"
+            [[ -n "${_own}" ]] && read -r _otok _ <<< "${_own}"
+            if [[ "${_otok}" != "${FW_LOCK_TOKENS[${_lf}]:-}" ]]; then
+                add_output_line "[FAIL] The lock at ${_lf} no longer names this process:"
+                add_output_line "[FAIL]   ${_own:-no owner recorded}"
+                add_output_line "[INFO] It is left in place: it may still be held by that owner."
+                return 1
+            fi
+            _rel="$(_fw_release_name "${_lf}")"
+            if ! mkdir "${_rel}" 2>/dev/null; then
+                add_output_line "[FAIL] Could not reserve the private release path: ${_rel}"
+                add_output_line "[FAIL] Nothing was deleted; the lock is left in place."
+                return 1
+            fi
+            if ! mv -T "${_lf}" "${_rel}/lock" 2>/dev/null; then
+                # Nothing was moved, so nothing may be deleted. A path
+                # that is already gone leaves no hold to keep.
+                rmdir "${_rel}" 2>/dev/null || true
+                [[ -e "${_lf}" ]] || unset "FW_LOCK_TOKENS[${_lf}]" 2>/dev/null || true
+                return 1
+            fi
+            _own="$(_fw_lock_owner "${_rel}/lock")"
+            [[ -n "${_own}" ]] && read -r _otok _ <<< "${_own}"
+            if [[ "${_otok}" != "${FW_LOCK_TOKENS[${_lf}]:-}" ]]; then
+                # We moved somebody else's directory. It is NEVER renamed
+                # back: rename REPLACES an existing EMPTY directory, so a
+                # process that acquired the path in that window would lose
+                # its fresh lock. The path is RE-OCCUPIED instead with
+                # mkdir - the one atomic, no-replace primitive - and the
+                # displaced record is put back into it. Best effort, not a
+                # guarantee: if somebody already holds the path, the lock
+                # is preserved under the private name and reported.
+                if mkdir "${_lf}" 2>/dev/null; then
+                    if mv -f "${_rel}/lock/owner" "${_lf}/owner" 2>/dev/null; then
+                        rmdir "${_rel}/lock" 2>/dev/null || true
+                        rmdir "${_rel}" 2>/dev/null || true
+                        add_output_line "[WARN] The lock at ${_lf} did not name this process;"
+                        add_output_line "[WARN] its record was put back and it is NOT released."
+                    else
+                        add_output_line "[FAIL] Could not restore the displaced record."
+                        add_output_line "[FAIL] It is preserved at ${_rel}/lock"
+                    fi
+                else
+                    add_output_line "[FAIL] The lock at ${_lf} was not ours and the path"
+                    add_output_line "[FAIL] was taken again: it is preserved at ${_rel}/lock"
+                fi
+                unset "FW_LOCK_TOKENS[${_lf}]" 2>/dev/null || true
+                return 1
+            fi
+            rm -rf "${_rel}" 2>/dev/null || true
         fi
         unset "FW_LOCK_FDS[${_lf}]" 2>/dev/null || true
         unset "FW_LOCK_TOKENS[${_lf}]" 2>/dev/null || true
@@ -7203,12 +7276,19 @@ confirmation() {
 # releases a dead holder, and in the mkdir fallback an automatic takeover
 # cannot be made race-free, so that path fails closed and says which lock and
 # which pid are in the way.
+# release_name <lockpath> - the private name a release reserves. mkdir on it
+# is exclusive, so the rename that follows can never replace a foreign object.
+release_name() { printf '%s.releasing.%s.%s%s' "$1" "$$" "${RANDOM}" "${RANDOM}"; }
+
 lock_owner() {
     # Two forms: a FILE when flock is the primitive, a DIRECTORY with an
     # owner inside when the mkdir fallback is in use. Reading only one of
     # them makes release silently skip and leaves a lock nobody can reuse.
-    [ -f "${lock}" ] && { head -n 1 "${lock}" 2>/dev/null; return 0; }
-    [ -f "${lock}/owner" ] && { head -n 1 "${lock}/owner" 2>/dev/null; return 0; }
+    # The path is an ARGUMENT so a release can ask about the private name it
+    # moved the lock to, not only about ${lock}.
+    local _p="${1:-${lock}}"
+    [ -f "${_p}" ] && { head -n 1 "${_p}" 2>/dev/null; return 0; }
+    [ -f "${_p}/owner" ] && { head -n 1 "${_p}/owner" 2>/dev/null; return 0; }
     return 0
 }
 
@@ -7453,7 +7533,7 @@ lock_acquire() {
 # it is a name that a previous holder, a reused pid or a hand-edited record can
 # spell just as easily.
 lock_release() {
-    local own="" otok=""
+    local own="" otok="" rel=""
     if [ -n "${LOCK_FD:-}" ]; then
         flock -u "${LOCK_FD}" 2>/dev/null || true
         exec {LOCK_FD}>&- 2>/dev/null || true
@@ -7477,12 +7557,56 @@ lock_release() {
     # reported as success.
     [ -d "${lock}" ] || return 1
 
+    # RENAME FIRST - the same rule as the main implementation: a check
+    # followed by a recursive delete can destroy a directory that was
+    # replaced in between. The private name is reserved with mkdir
+    # (exclusive), so the
+    # rename cannot replace a foreign object, and only that private name is
+    # ever deleted - after its record proved it is ours.
+    # BEFORE MOVING ANYTHING: the record must still name this execution.
+    # Moving a foreign directory would free the path while its owner still
+    # believes it holds the lock.
     own="$(lock_owner)"
     if [ -n "${own}" ]; then read -r otok _ <<< "${own}" || true; fi
+    if [ "${otok}" != "${token}" ]; then
+        log "rollback lock release: the record does not name this execution - leaving it"
+        return 1
+    fi
+    rel="$(release_name "${lock}")"
+    if ! mkdir "${rel}" 2>/dev/null; then
+        log "rollback lock release: private path exists (${rel}) - nothing deleted"
+        return 1
+    fi
+    if ! mv -T "${lock}" "${rel}/lock" 2>/dev/null; then
+        rmdir "${rel}" 2>/dev/null || true
+        [ -e "${lock}" ] || LOCK_HELD=0
+        return 1
+    fi
+    own="$(lock_owner "${rel}/lock")"
+    if [ -n "${own}" ]; then read -r otok _ <<< "${own}" || true; fi
     # The record must still name this execution; otherwise the lock is no
-    # longer ours and is left exactly where it is.
-    [ "${otok}" = "${token}" ] || return 1
-    rm -rf "${lock}" 2>/dev/null
+    # longer ours: put it back, never delete it.
+    if [ "${otok}" != "${token}" ]; then
+        # Never renamed back: rename REPLACES an empty directory, so a lock
+        # acquired in that window would be destroyed. Re-occupy the path
+        # with mkdir (atomic, no-replace) and put the record back. Best
+        # effort: if the path is already held, preserve and report.
+        if mkdir "${lock}" 2>/dev/null; then
+            if mv -f "${rel}/lock/owner" "${lock}/owner" 2>/dev/null; then
+                rmdir "${rel}/lock" 2>/dev/null || true
+                rmdir "${rel}" 2>/dev/null || true
+                log "WARN: the lock did not name this execution; its record was put back"
+            else
+                log "FAIL: could not restore the displaced record - it is at ${rel}/lock"
+            fi
+        else
+            log "FAIL: the lock was not ours and the path was taken again"
+            log "FAIL: it is preserved at ${rel}/lock - move it back by hand"
+        fi
+        LOCK_HELD=0
+        return 1
+    fi
+    rm -rf "${rel}" 2>/dev/null || true
     LOCK_HELD=0
     return 0
 }
