@@ -85,6 +85,11 @@ live process still references the directory. Sophos Antivirus
 (`icewarp-sophos`) and its files are never stopped or removed. Any failure or
 unrecognised property value aborts with the directory left in place.
 
+Validated on K-IceWarp (Rocky Linux 9.9, IceWarp 14.3.0.16): after menu 17,
+a reboot and `icewarpd.sh --restart control`, `C_AS_Live_Enable` stayed `0`,
+`/opt/icewarp/cyren` did not reappear, no `ctasd`/`ctipd` process restarted,
+and Sophos Antivirus stayed active.
+
 Both **Install ModSecurity** and **Install Nginx** ask
 `Do you want to force a complete clean rebuild? (y/N)` when the component already
 exists — answer `y` to discard stale artefacts when a previous run half-finished.

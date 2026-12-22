@@ -162,9 +162,11 @@ reproducing the live failure first.**
 
 ## 7. Option 17 review - Disable Anti-Spam Live / Cyren (2026-12-20)
 
-**Repository state:** branch `main`, HEAD `1c2fd99` (nothing committed or pushed
-for this work). Uncommitted: `bootstrap.sh`, `CHANGELOG.md`, `CLAUDE.md`,
-`README.md` and the new `tests/legacy/antispam_live_cyren_test.sh`.
+**Repository state at review time:** branch `main`, HEAD `1c2fd99` (nothing
+committed or pushed then). Uncommitted at that time: `bootstrap.sh`,
+`CHANGELOG.md`, `CLAUDE.md`, `README.md` and the new
+`tests/legacy/antispam_live_cyren_test.sh`. **Later committed as `14203f7` and
+pushed to `origin/main`; live validation on K-IceWarp is in §8.**
 
 ### Tests executed (Windows Git Bash; no live Linux host was used)
 
@@ -236,12 +238,14 @@ property name matches the checklist collector, `ctasd`/`ctipd` are the
 documented Cyren processes, `/opt/icewarp/cyren` is the Cyren directory, and
 `icewarpd.sh` documents no Cyren service name (hence no full-server stop).
 
-Still unverified on the real target: the actual process names on 14.3;
-whether any Cyren-specific systemd unit exists (and how `disable --now`
-behaves for a static unit); whether IceWarp respawns `ctasd`/`ctipd` after
-`C_AS_Live_Enable=0` - the code only watches a short window - especially
-after an IceWarp restart or a reboot; whether stopping them while IceWarp
-runs affects mail flow; and the real `tool.sh` get/set output for this key.
+At review time these were still unverified on the real target: the actual
+process names on 14.3; whether any Cyren-specific systemd unit exists (and how
+`disable --now` behaves for a static unit); whether IceWarp respawns
+`ctasd`/`ctipd` after `C_AS_Live_Enable=0` - the code only watches a short
+window - especially after an IceWarp restart or a reboot; whether stopping them
+while IceWarp runs affects mail flow; and the real `tool.sh` get/set output for
+this key. **All of these were subsequently validated live on K-IceWarp on
+2026-12-22 - see §8.**
 
 ### Minimum safe validation (lab IceWarp, never K-IceWarp)
 
@@ -259,10 +263,222 @@ If the processes come back, stop: the startup control (not the process
 kill) is incomplete, and the directory must not be removed on a production
 server until that is resolved.
 
-### Next action before commit / deployment
+### Next action before commit / deployment (at review time — now done)
 
-The working tree is ready to commit as-is (feature, docs and tests pass; the
-only red suite is the unrelated `bundle_extract_test.sh`). Deployment must
-wait for the lab validation above. Optionally, fix the bundle fixture
-dependency in a separate change so `tests/run.sh` can be green on a fresh
-clone.
+The working tree was ready to commit as-is (feature, docs and tests pass; the
+only red suite is the unrelated `bundle_extract_test.sh`). It was committed and
+pushed as `14203f7`, then validated live on K-IceWarp (§8). Optionally, fix the
+bundle fixture dependency in a separate change so `tests/run.sh` can be green on
+a fresh clone.
+
+---
+
+## 8. Option 17 live validation on K-IceWarp (2026-12-22)
+
+**Commit:** `14203f7` — `feat(bootstrap): add menu 17 to disable Anti-Spam Live and remove Cyren`,
+pushed to `origin/main`. Remote `origin/main` =
+`14203f7120bbe05be2cbc2e50014a0ea7875c38b`. The remote reports it moved to
+`mtitc-ir/icewarp-health-agent-remote-cli`; the push succeeded.
+Documentation-only follow-up commit after this validation is listed at the end.
+
+**Test server:** K-IceWarp, `root@65.109.216.202`, SSH port 22.
+Rocky Linux 9.9 (Blue Onyx), kernel `5.14.0-741.34.1.el9_9.x86_64`,
+IceWarp `14.3.0.16` (`tool.sh display system c_version`).
+No credentials or tokens are recorded here.
+
+### Deployment method
+
+- Uploaded `bootstrap.sh` from the repository with PuTTY `pscp` using the
+  existing local SSH key to `/root/bootstrap-opt17.sh` on K-IceWarp.
+- Local SHA-256 `35d4e451d4765f1b1efcbe4b1ccb6d79053ade99e4d7ff822e94fff9b7596860`
+  (591578 bytes, 13827 lines) matched `sha256sum` on the server; remote
+  `bash -n` passed.
+- Because the TUI needs a real terminal, it was started inside a Python
+  `pty` (220x60, `TERM=xterm-256color`) on the server, with keystrokes
+  written to a command file and all terminal output logged verbatim to
+  `/root/opt17-full.log` on K-IceWarp. Keys sent: 16 x `j`, Enter,
+  then `y` at the prompt, then `q`. The Python script ran on K-IceWarp only as
+  the terminal driver for the TUI; nothing in the repository was changed for it.
+- Bootstrap exit code: **`BOOTSTRAP_EXIT=0`** (`/root/opt17.exit`).
+
+### Pre-execution findings (2026-12-22 08:16:30 UTC, before any change)
+
+- `tool.sh get system C_AS_Live_Enable` -> `C_AS_Live_Enable: 1`
+- `tool.sh get system C_AS_CommTouch` -> `C_AS_CommTouch: 1`
+- `/opt/icewarp/cyren` exists (contains `ctasd`, `ctasd.bin`, `ctasd.conf`,
+  `ctasd-out.conf`, `ctipd`, `ctipd.bin`, `ctipd.conf`, `libasapsdk.so`,
+  `libaivse000.so`, `libjvse.so`, `log_server.bin`, etc.).
+  `/opt/icewarp/sophos` and `/opt/icewarp/spam` also exist.
+- Cyren processes (all cgroup `icewarp-control.service`, exe under
+  `/opt/icewarp/cyren/`; `comm` is `ctasd.bin` / `ctipd.bin`):
+  - PID 9751 (ppid 1) `ctasd.bin -l /opt/icewarp -c /opt/icewarp/cyren/ctasd.conf --pid /opt/icewarp/var/ctasd.pid`
+  - PID 9753 (ppid 9751) same command
+  - PID 9786 (ppid 1) `ctasd.bin -l /opt/icewarp -c /opt/icewarp/cyren/ctasd-out.conf --pid /opt/icewarp/var/ctasd-out.pid`
+  - PID 9789 (ppid 9786) same command
+  - PID 9820 (ppid 1) `ctipd.bin -l /opt/icewarp -c /opt/icewarp/cyren/ctipd.conf --pid /opt/icewarp/var/ctipd.pid`
+- Systemd units: **no Cyren-specific unit**. Loaded: `icewarp-cal.service`,
+  `icewarp-control.service`, `icewarp-im.service`, `icewarp-pop3.service`,
+  `icewarp-smtp.service` all active/running; `icewarp-sophos.service`
+  failed. Unit files: cal/control/im/pop3/smtp `enabled`; `icewarp-ldap.service`,
+  `icewarp-sophos.service`, `icewarp-sophos-as.service` `static`.
+- Pre-existing Sophos condition (NOT caused by option 17): `icewarp-sophos.service`
+  `failed (Result: oom-kill)` since `Tue 2026-12-22 04:06:05 UTC` (PID 192125,
+  killed by SIGKILL; journal also shows an OOM kill on Dec 21 03:39:34 UTC).
+  `savdid` was not running; `/opt/icewarp/sophos` was intact.
+  Server RAM: 1653 MB total, no swap, 656 MB available.
+- Mail-related listeners before: 25, 110, 143, 465, 587, 993, 995, 443,
+  32000, 32001, 22, plus Cyren's 8080 (`ctipd.bin`), 8088 and 8089
+  (`ctasd.bin`).
+- IceWarp version: `c_version: 14.3.0.16`.
+
+### TUI execution (entered 08:19 UTC; exit code 0)
+
+The pane showed the confirmation prompt
+`Disable Anti-Spam Live and remove /opt/icewarp/cyren? [y/N]` with:
+
+- `[INFO] === Disable Anti-Spam Live and Remove Cyren ===`
+- `[INFO] Cyren directory: /opt/icewarp/cyren`
+- `[INFO] Anti-Spam Live will be disabled (C_AS_Live_Enable=0).`
+- `[INFO] Only Cyren processes (ctasd, ctipd) are stopped; the`
+- `[INFO] Anti-Spam rules and Sophos Antivirus are not changed.`
+- `[WARN] /opt/icewarp/cyren will be PERMANENTLY removed after the stop succeeds.`
+
+After `y`:
+
+```
+[INPUT] Yes
+[INFO] IceWarp tool: /opt/icewarp/tool.sh
+[INFO] C_AS_Live_Enable = 1 (on)
+[INFO] Disabling Anti-Spam Live: C_AS_Live_Enable = 0
+[OK] Anti-Spam Live disabled and verified (C_AS_Live_Enable = 0).
+[INFO] No Cyren systemd units were found.
+[INFO] Stopping Cyren processes (ctasd, ctipd):
+[INFO]   SIGTERM ctasd.bin (pid 9751)
+[INFO]   SIGTERM ctasd.bin (pid 9753)
+[INFO]   SIGTERM ctasd.bin (pid 9786)
+[INFO]   SIGTERM ctasd.bin (pid 9789)
+[INFO]   SIGTERM ctipd.bin (pid 9820)
+[OK] Cyren processes were stopped and stayed stopped.
+[INFO] Removing /opt/icewarp/cyren ...
+[OK] Verified Anti-Spam Live is disabled (C_AS_Live_Enable = 0).
+[OK] Verified no Cyren process (ctasd/ctipd) is running.
+[OK] Verified /opt/icewarp/cyren no longer exists.
+[OK] Anti-Spam Live disabled and /opt/icewarp/cyren removed.
+```
+
+Final TUI status: `Cyren removed`. No SIGKILL was needed; no Cyren unit
+existed, so `systemctl disable --now` was not called. Exit code 0.
+
+### Post-execution findings before reboot (08:19:22 UTC)
+
+- `C_AS_Live_Enable: 0` and `C_AS_CommTouch: 0` (IceWarp mirrored the alias).
+- `/opt/icewarp/cyren`: `No such file or directory`.
+  `/opt/icewarp/spam` and `/opt/icewarp/sophos` still present.
+- No `ctasd`/`ctipd` process and no `/proc/*/exe` link under
+  `/opt/icewarp/cyren/`.
+- `icewarp-control`, `icewarp-smtp`, `icewarp-pop3`, `icewarp-im`,
+  `icewarp-cal` all `active` and `enabled`; listeners 25, 110, 143, 465,
+  587, 993, 995, 443, 32000, 32001 still present; 8080/8088/8089 gone with
+  Cyren.
+- `icewarp-sophos.service`: still `failed` with the same pre-existing
+  `oom-kill` timestamp of 04:06:05 UTC (unchanged); Sophos files intact.
+  It was already failed before option 17 ran (see pre-execution findings).
+- IceWarp log: `SYSTEM [0000] 08:18:54 Configuration update scheduled` and
+  `Configuration updated`.
+- Pre-reboot mail-flow test (08:19:43 UTC, SMTP 127.0.0.1:25 to
+  `admin@designhost.ir`): message id `202612220819430001` accepted
+  (`250 2.6.0 240 bytes received ... accepted for delivery`), delivered to
+  `/opt/icewarp/mail/designhost.ir/admin/inbox/202612220819430006.imap`.
+
+### Reboot validation
+
+- `systemctl reboot` issued at 08:19:58 UTC (previous uptime 5 days 20:41).
+- Server returned on SSH port 22. At 08:20:33 UTC: `systemctl
+  is-system-running` = `running`; new boot time `2026-12-22 08:20:07 UTC`;
+  new boot_id `a8db6ebe-54e4-4753-8ca2-b0b0a23f6b8f`; uptime 0 min.
+- 08:20:33 UTC after reboot:
+  - `C_AS_Live_Enable: 0`, `C_AS_CommTouch: 0` (persisted).
+  - `/opt/icewarp/cyren`: `No such file or directory` (did not reappear);
+    `/opt/icewarp/sophos` and `/opt/icewarp/spam` still present.
+  - No `ctasd`/`ctipd` process; no `/proc/*/exe` link under
+    `/opt/icewarp/cyren/`.
+  - Sophos: `icewarp-sophos.service` **active (running)** since 08:20:14 UTC,
+    Main PID 1052 `savdid`, exe `/opt/icewarp/sophos/savdid`. (It came up
+    after reboot; it had been OOM-killed before the test started.)
+  - `icewarp-control`, `icewarp-smtp`, `icewarp-pop3`, `icewarp-im`,
+    `icewarp-cal`: all active and enabled. `icewarp-sophos-as.service`
+    loaded inactive/static.
+  - Listeners: 25, 110, 143, 465, 587, 993, 995, 443, 32000, 32001, 22.
+    8080/8088/8089 absent.
+  - Memory: 1653 MB total, 757 MB available, no swap.
+- Post-reboot mail-flow test (08:20:45 UTC): message id
+  `202612220820450001` accepted; delivered to
+  `/opt/icewarp/mail/designhost.ir/admin/inbox/202612220820460006.imap`.
+  `ctasd`/`ctipd` still absent and `/opt/icewarp/cyren` still absent
+  afterwards.
+- IceWarp service restart at 08:20:59 UTC:
+  `/opt/icewarp/icewarpd.sh --restart control` printed
+  `Stopping control ... OK` / `Starting control ... OK`, `RESTART_RC=0`.
+  At 08:21:18 UTC (and again 08:21:47 UTC): `C_AS_Live_Enable: 0`,
+  `/opt/icewarp/cyren` absent, no `ctasd`/`ctipd` process, no exe link under
+  the Cyren directory. IceWarp stopped and restarted Sophos cleanly during this
+  control restart (journal 08:21:01–08:21:08 UTC); Sophos is active with PID
+  2730 (`/opt/icewarp/sophos/savdid`). SMTP/POP3/IM/cal were not stopped
+  (same PIDs 774/776/773/771), control PID changed 775 -> 2718.
+- Mail-flow test after the control restart (08:21:47 UTC): message id
+  `202612220821480010` accepted; delivered to
+  `/opt/icewarp/mail/designhost.ir/admin/inbox/202612220821480015.imap`.
+- Final check at 08:22:59 UTC: `C_AS_Live_Enable: 0`,
+  `C_AS_CommTouch: 0`, `C_AS_SpamAssassinScoreValue: 3.00`,
+  `/opt/icewarp/cyren` absent; only `savdid` (PID 2730) among
+  Sophos/Cyren processes; all five IceWarp core units active; same listener
+  set; no OOM-killer message since boot; 650 MB available.
+
+### Verdict
+
+- **Option 17 executed successfully on K-IceWarp** (exit 0, final status
+  `Cyren removed`).
+- **Cyren stayed absent after reboot and after an IceWarp control restart.**
+  IceWarp 14.3.0.16 did not respawn `ctasd` or `ctipd` once
+  `C_AS_Live_Enable=0`; the property persisted as 0.
+- **Sophos AV was not disabled or removed.** It was already failed from an
+  earlier OOM kill when the test began; after reboot (and after the control
+  restart) `icewarp-sophos.service` is active/running with `savdid`, and
+  `/opt/icewarp/sophos` is intact.
+- **IceWarp mail services stayed healthy:** control/smtp/pop3/im/cal active,
+  SMTP/POP3/IMAP/control ports listening, and local SMTP delivery to
+  `admin@designhost.ir` succeeded before reboot, after reboot and after the
+  control restart.
+- **Only Anti-Spam Live was changed**: `C_AS_Live_Enable` (and its IceWarp
+  alias `C_AS_CommTouch` followed to 0); `/opt/icewarp/spam` and other
+  Anti-Spam properties were untouched; no general Anti-Spam disable was issued.
+
+### Remaining limitations / notes
+
+- The live processes are named `ctasd.bin` and `ctipd.bin`; the
+  implementation matches them by their executable path under
+  `/opt/icewarp/cyren/` (the `comm` values do not equal `ctasd`/`ctipd`).
+- No Cyren-specific systemd unit exists on this build; the unit-discovery path
+  was exercised only with mocks, not against a real unit.
+- Sophos had recurring OOM kills before this change (Dec 21 03:39 UTC and Dec 22
+  04:06 UTC) on this 1653 MB, swap-less server. After reboot it was active, but
+  the host's memory pressure predates option 17 and may recur.
+- Three test emails were sent to the local `admin@designhost.ir` mailbox and
+  left there. Evidence files were left on K-IceWarp under `/root/opt17*`
+  (`opt17-full.log`, `opt17-pre.txt`, `opt17-post.txt`,
+  `opt17-after-reboot.txt`, `opt17-after-control-restart.txt`,
+  `opt17-final-state.txt`, `opt17-mailtest-*.txt`, `opt17.exit`,
+  `run_opt17_tui.py`, `opt17_mailtest.py`, `bootstrap-opt17.sh`) and
+  locally in `C:\Users\mrkashi\Documents\Default Project\.icewarp-live-evidence\`
+  (outside the repository).
+- The only red test remains `tests/legacy/bundle_extract_test.sh`, because it
+  depends on the missing untracked fixture `enc.zip`; unrelated to option 17.
+
+### Next action
+
+- No further code change is required for option 17; it is ready for
+  production use after this live validation. The documentation commit carrying
+  this section is the follow-up commit on `main`.
+- Optional, separate change: make `tests/legacy/bundle_extract_test.sh`
+  self-contained (generate its ZipCrypto fixture or skip with a reason when
+  absent).

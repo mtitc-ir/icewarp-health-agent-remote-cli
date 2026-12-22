@@ -264,6 +264,17 @@ value, failed write, failed unit or process stop, live directory dependency
 (exe/cwd/maps), or mount point aborts with the directory intact. Post-removal
 checks verify the property, units, processes and absence of the directory.
 
+Live-validated on K-IceWarp (Rocky Linux 9.9, IceWarp 14.3.0.16, commit
+`14203f7`): the real Cyren processes are `ctasd.bin` (two parent/child pairs,
+`ctasd.conf` and `ctasd-out.conf`) and `ctipd.bin`, all with executables under
+`/opt/icewarp/cyren/` and cgroup `icewarp-control.service`; there are no
+Cyren-specific systemd units. The process matcher therefore identifies them by
+their executable path (their `comm` is `ctasd.bin`/`ctipd.bin`, not `ctasd`).
+After menu 17 set `C_AS_Live_Enable=0` and removed the directory, a reboot and
+`icewarpd.sh --restart control` left the property at `0`, the directory absent,
+no `ctasd`/`ctipd` process running and Sophos (`savdid`, `icewarp-sophos.service`)
+active. Do not add a Cyren unit assumption or relax the path-based match.
+
 **Configure CSF must never be able to lock the operator out.** Menu 15 stops
 being a config write plus `csf -r`; it is a snapshot / apply / verify / rollback
 transaction. The rules below are invariants, not preferences.
