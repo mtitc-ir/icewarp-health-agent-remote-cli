@@ -157,3 +157,112 @@ reproducing the live failure first.**
 | `README.md` | Operator documentation |
 | `CHANGELOG.md` | Every change, with the live symptom it fixed |
 | `handoff.md` | This file |
+
+---
+
+## 7. Option 17 review - Disable Anti-Spam Live / Cyren (2026-12-20)
+
+**Repository state:** branch `main`, HEAD `1c2fd99` (nothing committed or pushed
+for this work). Uncommitted: `bootstrap.sh`, `CHANGELOG.md`, `CLAUDE.md`,
+`README.md` and the new `tests/legacy/antispam_live_cyren_test.sh`.
+
+### Tests executed (Windows Git Bash; no live Linux host was used)
+
+| Run | Result |
+|-----|--------|
+| `tests/run.sh`, first run | 24 suites passed, 2 failed - 791 passed, 11 failed, 8 skipped |
+| `tests/run.sh`, second run | 25 suites passed, 1 failed - 796 passed, 6 failed, 8 skipped |
+| `tests/firewall/verify_test.sh` alone | 30 passed, 0 failed (several runs) |
+| `tests/legacy/antispam_live_cyren_test.sh` alone | 145 passed, 0 failed |
+
+The 8 skips are environmental and pre-existing: `firewall/flock_linux_test.sh`
+(no util-linux `flock` on Git Bash) and `firewall/rollback_coordination_test.sh`
+(cannot make a directory read-only on this Windows mount).
+
+### The two previously failing suites
+
+- **`firewall/verify_test.sh` - not a regression, not an order dependency.**
+  It failed five assertions in the first aggregate run (`got [2]`, i.e.
+  UNVERIFIABLE, instead of 0/1) and passed 30/30 in the second aggregate run
+  and in every standalone run. It is the FIRST suite `tests/run.sh` executes,
+  so no earlier suite can influence it, and neither the suite nor
+  `bootstrap.sh`'s verdict code changed in this work. The failure is a
+  transient environment effect on this low-memory Windows host (sporadic
+  subprocess/awk failures make a chain lookup look absent) and could not be
+  reproduced. No code was changed for it.
+- **`legacy/bundle_extract_test.sh` - not self-contained.** It hardcodes
+  `ZIP="C:/Users/mrkashi/AppData/Local/Temp/enc.zip"`, an untracked temp
+  fixture from the developer machine (never in git history; the test was
+  migrated from an ad-hoc scratch suite). The file no longer exists and this
+  environment has `unzip` but no `zip`/`7z`/`jar`, so it cannot be
+  regenerated here. Six assertions fail on `unzip` exit 9 (file not found);
+  the two guard assertions still pass. Unrelated to option 17 and left
+  unchanged; a separate fix would be to skip the suite when the fixture is
+  absent (or generate it when `zip` is available).
+
+### Option 17 review verdict
+
+No safety-critical defect was found. One minor concrete defect was fixed in
+`_cyren_scan_rows`: reading `/proc/<pid>/comm|stat` with `2>/dev/null` placed
+AFTER `< file` does not suppress a redirection error, so a process exiting
+mid-scan printed `No such file or directory` to stderr on every scan (visible
+on this host's `/proc`, racy on Linux). The redirections are now ordered
+`2>/dev/null < file`, the proc root became an argument (test seam, as with
+the watchdog proc path), and a focused regression test scans a fixture tree
+with a live process, a zombie, a missing `comm` and a missing `stat`:
+3 new assertions, 142 -> 145.
+
+Reviewed and unchanged:
+
+- `C_AS_Live_Enable` is read from the checklist's own key, the documented
+  alias `C_AS_CommTouch` is used only when the primary key is not exposed,
+  and only recognised boolean values are accepted (anything else aborts).
+- The write happens only when the value reads enabled, and is verified by
+  read-back before anything else is touched.
+- Fail-closed paths: unreadable key, unknown value, failed write, unchanged
+  read-back, unit-disable failure, unit still enabled, process stop or
+  respawn, live directory references, mount point.
+- Sophos is excluded structurally (`savdid` lives under `/opt/icewarp/sophos`,
+  and `icewarp-sophos.service` contains no `ctasd`/`ctipd`/`cyren` token);
+  tests prove it is never queried or signalled.
+- Deletion happens only after all preconditions and is followed by
+  post-checks; the directory is never the target of a broad search.
+- Already absent: exit 0, no confirmation, no tool or service call.
+
+### Rocky Linux 9.9 / IceWarp 14.3.0.16 compatibility
+
+Verified only from code and documentation (no server was accessed): the
+property name matches the checklist collector, `ctasd`/`ctipd` are the
+documented Cyren processes, `/opt/icewarp/cyren` is the Cyren directory, and
+`icewarpd.sh` documents no Cyren service name (hence no full-server stop).
+
+Still unverified on the real target: the actual process names on 14.3;
+whether any Cyren-specific systemd unit exists (and how `disable --now`
+behaves for a static unit); whether IceWarp respawns `ctasd`/`ctipd` after
+`C_AS_Live_Enable=0` - the code only watches a short window - especially
+after an IceWarp restart or a reboot; whether stopping them while IceWarp
+runs affects mail flow; and the real `tool.sh` get/set output for this key.
+
+### Minimum safe validation (lab IceWarp, never K-IceWarp)
+
+1. Record `tool.sh get system C_AS_Live_Enable`, `ps -eo pid,comm,args |
+   grep -E 'ctasd|ctipd'` and `systemctl list-units --all | grep -iE
+   'cyren|ctasd|ctipd'`.
+2. Send a test mail, then run menu 17.
+3. Confirm the property reads 0, the processes are gone, the directory is
+   gone, and a test mail still flows.
+4. Restart IceWarp (`icewarpd.sh --restart control`, then a full stop/start
+   if needed) and repeat step 3's checks.
+5. Reboot the lab server and repeat them again.
+
+If the processes come back, stop: the startup control (not the process
+kill) is incomplete, and the directory must not be removed on a production
+server until that is resolved.
+
+### Next action before commit / deployment
+
+The working tree is ready to commit as-is (feature, docs and tests pass; the
+only red suite is the unrelated `bundle_extract_test.sh`). Deployment must
+wait for the lab validation above. Optionally, fix the bundle fixture
+dependency in a separate change so `tests/run.sh` can be green on a fresh
+clone.

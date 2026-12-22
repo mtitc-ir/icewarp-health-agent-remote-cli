@@ -247,6 +247,22 @@ other; running them out of order leaves a half-configured proxy.
 | 14 | Install CSF | Firewall last: opening the mail ports before the proxy exists causes no harm, but doing it after avoids a lockout during the build. |
 | 15 | Configure CSF | Snapshot → write `TCP_IN`/`UDP_IN`/`IPV6` → `csf -r` → verify → roll back on failure. Public: SSH (discovered), 80/443 (the console shares 443), the mail ports, SIP and IceWarp Control. **Never 8080/8443.** |
 | 16 | RPC Access | `action_configure_rpc` — edits the console SNI and the trusted admin list, then reapplies Nginx. |
+| 17 | Disable Anti-Spam Live / Cyren | Separate maintenance step (`antispam_cyren` → `action_disable_antispam_live`), independent of the install order above. |
+
+**Disable Anti-Spam Live / Remove Cyren (menu 17) is its own fail-closed transaction.** It
+runs only for an existing `<IW_ROOT>/cyren` directory and asks for explicit
+confirmation first; a decline returns 2 and changes nothing, an absent directory
+returns 0 as "already absent". Only `C_AS_Live_Enable` is changed (legacy alias
+`C_AS_CommTouch` only if the primary key is not exposed), and only when it reads
+enabled; the write is verified by read-back. Other Anti-Spam properties,
+`/opt/icewarp/spam` and Sophos Antivirus (`savdid`, `icewarp-sophos.service`)
+are never touched. It never calls `icewarpd.sh --stop` (no Cyren service name is
+documented there, and stopping the server would interrupt mail); it stops only
+`ctasd`/`ctipd` processes (TERM, then KILL, plus a respawn check) and disables
+only systemd units whose own name contains a Cyren token. Any unknown property
+value, failed write, failed unit or process stop, live directory dependency
+(exe/cwd/maps), or mount point aborts with the directory intact. Post-removal
+checks verify the property, units, processes and absence of the directory.
 
 **Configure CSF must never be able to lock the operator out.** Menu 15 stops
 being a config write plus `csf -r`; it is a snapshot / apply / verify / rollback

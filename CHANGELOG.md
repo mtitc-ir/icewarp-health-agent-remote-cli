@@ -5,6 +5,40 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Disable Anti-Spam Live / Remove Cyren (Bootstrap menu item 17).** A
+  confirmation-based TUI step that acts only when the Cyren directory
+  (`<IW_ROOT>/cyren`; `/opt/icewarp/cyren` in production) exists. An absent
+  directory is reported as already absent and the step exits 0. The step reads
+  IceWarp's `C_AS_Live_Enable` property (the checklist source key, verified in
+  tool.help) and falls back to its documented legacy alias `C_AS_CommTouch`
+  only when the primary key is not exposed. Only recognised off/on values are
+  accepted; the property is set to 0 only when it is enabled, and the write is
+  verified by reading it back. The step then disables and stops any systemd
+  units named specifically for Cyren (token matcher: `ctasd`, `ctipd` or
+  `cyren` — never `icewarp.service`, `icewarpd.service` or
+  `icewarp-sophos.service`), stops the actual `ctasd`/`ctipd` processes
+  (SIGTERM, then SIGKILL if needed, plus a respawn check), and refuses deletion
+  if any live process still references the directory or it is a mount point.
+  Only after all of that succeeds is the directory removed, followed by
+  post-operation checks of the property, units, processes and the directory.
+  Safety boundaries: only Anti-Spam Live is disabled — other Anti-Spam rules
+  and settings are untouched; Sophos Antivirus (`savdid`,
+  `icewarp-sophos.service`) and `/opt/icewarp/spam` are never matched,
+  stopped or removed. Any failure or unknown value stops the step with the
+  directory intact; declining confirmation returns 2 and changes nothing.
+  Tests: `tests/legacy/antispam_live_cyren_test.sh` (145 cases) covers
+  absence, decline, non-directory targets, already-disabled, enabled with a
+  verified write, tool write/read-back failure, unreadable or unknown
+  property, the legacy alias, process-stop failure, unit-disable failure, a
+  unit staying enabled, live directory dependencies, mount point, respawn,
+  missing tool.sh, unsafe root, an idempotent second run, the real /proc
+  scanner (a vanished process is skipped silently) and the Sophos/other
+  unit exclusions. All external interactions are mocked on Git Bash; live
+  `/proc`, `systemctl`, `kill` and real `tool.sh` behaviour remain
+  pending validation on Rocky Linux 9.
+
 ### Fixed (release re-checks ownership in the mkdir fallback)
 
 - **Release deleted a mkdir lock that had been re-created by another

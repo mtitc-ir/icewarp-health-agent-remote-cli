@@ -264,6 +264,7 @@ MENU_LABELS=(
     "Install CSF"
     "Configure CSF"
     "RPC Access"
+    "Disable Anti-Spam Live / Cyren"
     "Resource Overview"
     "Quit"
 )
@@ -284,6 +285,7 @@ MENU_ACTIONS=(
     "csf_install"
     "csf_config"
     "rpc_config"
+    "antispam_cyren"
     "resources"
     "quit"
 )
@@ -12835,6 +12837,504 @@ action_backup() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
+# Disable Anti-Spam Live / Remove Cyren  (menu item 17: antispam_cyren)
+#
+# IceWarp facts this step relies on (checklist, tool.help history and IceWarp
+# documentation - verified, not guessed):
+#   * Anti-Spam Live is the boolean system property C_AS_Live_Enable (alias of
+#     the older C_AS_CommTouch in tool.help). 0 disables it and is the value
+#     config/recommended.conf uses; the checklist collector reads the same key.
+#     Other Anti-Spam settings are never touched.
+#   * Cyren's processes are ctasd (anti-spam) and ctipd (IP reputation); Epos
+#     keeps their binaries in /opt/icewarp/cyren and the spam databases
+#     separately in /opt/icewarp/spam, which this step leaves alone.
+#   * Sophos Antivirus is a different engine/service (savdid,
+#     icewarp-sophos.service) and is never matched, stopped or removed.
+#   * icewarpd.sh documents no Cyren service name, so this step never runs
+#     "icewarpd.sh --stop": stopping the whole server would interrupt mail and
+#     every other service. Only Cyren processes are signalled, and only systemd
+#     units whose own name is specifically Cyren's are disabled.
+#
+# Nothing is deleted until every earlier step has succeeded and the
+# post-conditions have been verified. If the property cannot be identified or
+# changed, or any stop/verification fails, the directory is left intact.
+# ---------------------------------------------------------------------------
+
+# _cyren_as_live_state <value> - off / on / unknown. Only the values
+# IceWarp's boolean properties are known to take are accepted; anything else is
+# UNKNOWN and the caller refuses to continue rather than guess.
+_cyren_as_live_state() {
+    local _v="${1:-}"
+    _v="${_v//[[:space:]]/}"
+    _v="${_v,,}"
+    case "${_v}" in
+        0|false|off|no)   printf 'off' ;;
+        1|true|on|yes)    printf 'on' ;;
+        *)                printf 'unknown' ;;
+    esac
+}
+
+# _cyren_is_ours <comm> <exe> <cyren-dir> - is this a Cyren process?
+# The process names verified in IceWarp's logs and documentation are ctasd and
+# ctipd; Epos keeps their executables under the Cyren directory, so an
+# executable inside that directory also matches. Sophos's savdid and every
+# other process fall through to "no".
+_cyren_is_ours() {
+    local _comm="${1:-}" _exe="${2:-}" _dir="${3:-}" _prefix=""
+    [[ -n "${_dir}" ]] || return 1
+    if [[ -n "${_exe}" ]]; then
+        _prefix="${_dir%/}/"
+        [[ "${_exe}" == "${_prefix}"* ]] && return 0
+    fi
+    case "${_comm}" in
+        ctasd|ctipd) return 0 ;;
+    esac
+    return 1
+}
+
+# _cyren_unit_is_ours <unit> - only a systemd service unit whose name has a
+# Cyren token (ctasd, ctipd or cyren). This excludes icewarp.service,
+# icewarpd.service and icewarp-sophos.service by construction.
+_cyren_unit_is_ours() {
+    local _u="${1:-}" _base="" _tok="" _ifs_save=""
+    _u="${_u,,}"
+    [[ "${_u}" == *.service ]] || return 1
+    _base="${_u%.service}"
+    _ifs_save="$IFS"
+    local IFS='-_.@'
+    for _tok in ${_base}; do
+        case "${_tok}" in
+            ctasd|ctipd|cyren) IFS="${_ifs_save}"; return 0 ;;
+        esac
+    done
+    IFS="${_ifs_save}"
+    return 1
+}
+
+# _cyren_units - list (one per line, unique) systemd service units that belong
+# specifically to Cyren. Empty when systemctl is absent or no such unit exists.
+# Reads both unit files and loaded units so an inactive enabled unit is found.
+_cyren_units() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    {
+        systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null
+        systemctl list-units --type=service --all --no-legend --no-pager 2>/dev/null
+    } | awk '{
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /\.service$/) { print $i; break }
+    }' | while IFS= read -r _u; do
+        [[ -n "${_u}" ]] || continue
+        _cyren_unit_is_ours "${_u}" && printf '%s\n' "${_u}"
+    done | sort -u
+    return 0
+}
+
+# _cyren_unit_inactive_disabled <unit> - not active and not in an enabled state.
+# "static"/"indirect" are not enablement symlinks; the states listed below are
+# how systemd starts a unit automatically. A state that cannot be read is not
+# proof of anything and therefore fails closed.
+_cyren_unit_inactive_disabled() {
+    local _u="${1:-}" _st="" _act=""
+    command -v systemctl >/dev/null 2>&1 || return 1
+    _act="$(systemctl is-active "${_u}" 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+    case "${_act}" in
+        active|activating|reloading|deactivating|refreshing) return 1 ;;
+        inactive|failed|dead|unknown) ;;
+        *) return 1 ;;
+    esac
+    _st="$(systemctl is-enabled "${_u}" 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+    case "${_st}" in
+        enabled|enabled-runtime|linked|linked-runtime|alias) return 1 ;;
+    esac
+    return 0
+}
+
+# _cyren_disable_unit <unit> - disable and stop one Cyren systemd unit and
+# verify both. A failure is fatal to the whole step.
+_cyren_disable_unit() {
+    local _u="${1:-}" _out="" _rc=0
+    if ! command -v systemctl >/dev/null 2>&1; then
+        add_output_line "[FAIL] Cannot disable ${_u}: systemctl is not available."
+        return 1
+    fi
+    _out="$(systemctl disable --now "${_u}" 2>&1)" || _rc=$?
+    if (( _rc != 0 )); then
+        add_output_line "[FAIL] Could not disable and stop systemd unit ${_u} (rc=${_rc})."
+        [[ -n "${_out}" ]] && add_output_line "[INFO] ${_out}"
+        return 1
+    fi
+    if ! _cyren_unit_inactive_disabled "${_u}"; then
+        add_output_line "[FAIL] Systemd unit ${_u} is still active or enabled after disable --now."
+        return 1
+    fi
+    add_output_line "[OK] Disabled and stopped systemd unit ${_u}."
+    return 0
+}
+
+# _cyren_scan_rows [proc-root] - print "<pid>\t<comm>\t<exe>" for every live
+# process under the proc root (default /proc; zombies and dead tasks skipped).
+# Exe is the <pid>/exe link. The root is an ARGUMENT (test seam), never an
+# environment variable, and tests also override this function so no test reads
+# or signals host processes.
+_cyren_scan_rows() {
+    local _proc="${1:-/proc}" _p="" _pid="" _comm="" _stat="" _state="" _exe=""
+    [[ -d "${_proc}" ]] || return 0
+    for _p in "${_proc}"/[0-9]*; do
+        [[ -d "${_p}" ]] || continue
+        _pid="${_p##*/}"
+        # 2>/dev/null comes FIRST: a process can exit between the glob and the
+        # read, and a failed redirection is reported before a later
+        # redirection (2>/dev/null < file) could suppress it.
+        IFS= read -r _comm 2>/dev/null < "${_p}/comm" || continue
+        IFS= read -r _stat 2>/dev/null < "${_p}/stat" || continue
+        _state="${_stat##*) }"
+        _state="${_state%% *}"
+        case "${_state}" in
+            Z|X|x) continue ;;
+        esac
+        _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
+        printf '%s\t%s\t%s\n' "${_pid}" "${_comm}" "${_exe}"
+    done
+    return 0
+}
+
+# _cyren_live_rows <cyren-dir> - the rows above that really are Cyren.
+_cyren_live_rows() {
+    local _dir="${1:-}" _pid="" _comm="" _exe=""
+    while IFS=$'\t' read -r _pid _comm _exe; do
+        [[ -n "${_pid}" ]] || continue
+        _cyren_is_ours "${_comm}" "${_exe}" "${_dir}" && \
+            printf '%s\t%s\t%s\n' "${_pid}" "${_comm}" "${_exe}"
+    done < <(_cyren_scan_rows)
+    return 0
+}
+
+# _cyren_signal <pid> <TERM|KILL> - signal one identified Cyren process.
+_cyren_signal() {
+    local _pid="${1:-}" _sig="${2:-}"
+    case "${_pid}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    (( _pid > 1 )) || return 1
+    kill -s "${_sig}" "${_pid}" 2>/dev/null
+}
+
+# _cyren_wait_tick - one short wait step (overridden to a no-op in tests).
+_cyren_wait_tick() { sleep 0.2; }
+
+# _cyren_stop_processes <cyren-dir> - TERM every Cyren process, wait for exit,
+# KILL any that remain, then wait for a short settle window to catch a respawn.
+# Returns 1 if any Cyren process is still running or comes back.
+_cyren_stop_processes() {
+    local _dir="${1:-}" _rows="" _pid="" _comm="" _exe="" _i=0
+    _rows="$(_cyren_live_rows "${_dir}")"
+    if [[ -z "${_rows}" ]]; then
+        add_output_line "[OK] No Cyren processes are running."
+        return 0
+    fi
+
+    add_output_line "[INFO] Stopping Cyren processes (ctasd, ctipd):"
+    while IFS=$'\t' read -r _pid _comm _exe; do
+        [[ -n "${_pid}" ]] || continue
+        add_output_line "[INFO]   SIGTERM ${_comm:-process} (pid ${_pid})"
+        _cyren_signal "${_pid}" TERM 2>/dev/null || true
+    done <<< "${_rows}"
+    for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+        _cyren_wait_tick
+        [[ -z "$(_cyren_live_rows "${_dir}")" ]] && break
+    done
+
+    _rows="$(_cyren_live_rows "${_dir}")"
+    if [[ -n "${_rows}" ]]; then
+        add_output_line "[WARN] Some Cyren processes ignored SIGTERM - sending SIGKILL."
+        while IFS=$'\t' read -r _pid _comm _exe; do
+            [[ -n "${_pid}" ]] || continue
+            add_output_line "[INFO]   SIGKILL ${_comm:-process} (pid ${_pid})"
+            _cyren_signal "${_pid}" KILL 2>/dev/null || true
+        done <<< "${_rows}"
+        for _i in 1 2 3 4 5 6 7 8 9 10; do
+            _cyren_wait_tick
+            [[ -z "$(_cyren_live_rows "${_dir}")" ]] && break
+        done
+    fi
+
+    _rows="$(_cyren_live_rows "${_dir}")"
+    if [[ -n "${_rows}" ]]; then
+        add_output_line "[FAIL] Cyren processes are still running after SIGKILL:"
+        while IFS=$'\t' read -r _pid _comm _exe; do
+            [[ -n "${_pid}" ]] || continue
+            add_output_line "[FAIL]   ${_comm:-process} (pid ${_pid})"
+        done <<< "${_rows}"
+        return 1
+    fi
+
+    # A respawn here means IceWarp's automatic startup is still active.
+    for _i in 1 2 3 4 5 6 7 8 9 10; do
+        _cyren_wait_tick
+        _rows="$(_cyren_live_rows "${_dir}")"
+        [[ -n "${_rows}" ]] && break
+    done
+    if [[ -n "${_rows}" ]]; then
+        add_output_line "[FAIL] A Cyren process started again after being stopped:"
+        while IFS=$'\t' read -r _pid _comm _exe; do
+            [[ -n "${_pid}" ]] || continue
+            add_output_line "[FAIL]   ${_comm:-process} (pid ${_pid})"
+        done <<< "${_rows}"
+        return 1
+    fi
+    add_output_line "[OK] Cyren processes were stopped and stayed stopped."
+    return 0
+}
+
+# _cyren_dir_dependents <cyren-dir> - live processes whose executable, working
+# directory or memory map is inside the Cyren directory. Any output blocks
+# deletion: a service still depends on files that would be removed.
+_cyren_dir_dependents() {
+    local _dir="${1%/}" _p="" _pid="" _t="" _link=""
+    [[ -n "${_dir}" && -d /proc ]] || return 0
+    for _p in /proc/[0-9]*; do
+        [[ -d "${_p}" ]] || continue
+        _pid="${_p##*/}"
+        for _t in exe cwd; do
+            _link="$(readlink "${_p}/${_t}" 2>/dev/null || true)"
+            case "${_link}" in
+                "${_dir}"|"${_dir}"/*) printf 'pid %s %s -> %s\n' "${_pid}" "${_t}" "${_link}" ;;
+            esac
+        done
+    done
+    grep -laF -e "${_dir}/" /proc/[0-9]*/maps 2>/dev/null | while IFS= read -r _p; do
+        _pid="${_p#/proc/}"
+        _pid="${_pid%%/*}"
+        printf 'pid %s maps %s\n' "${_pid}" "${_dir}"
+    done
+    return 0
+}
+
+# _cyren_is_mountpoint <path> - true when the directory is a mount point.
+_cyren_is_mountpoint() {
+    local _d="${1:-}" _dev="" _pdev=""
+    [[ -n "${_d}" ]] || return 1
+    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "${_d}" 2>/dev/null; then
+        return 0
+    fi
+    _dev="$(stat -c '%d' "${_d}" 2>/dev/null || true)"
+    _pdev="$(stat -c '%d' "$(dirname "${_d}")" 2>/dev/null || true)"
+    [[ -n "${_dev}" && -n "${_pdev}" && "${_dev}" != "${_pdev}" ]]
+}
+
+# action_disable_antispam_live - menu item 17. Disable IceWarp Anti-Spam Live,
+# stop Cyren, disable its automatic startup, then remove <IW_ROOT>/cyren.
+# rc 0 = done or already absent, 2 = cancelled, 1 = failed (directory intact
+# unless a post-removal verification fails; any such failure is reported).
+action_disable_antispam_live() {
+    local _root="${IW_ROOT:-/opt/icewarp}"
+    local _cyren="" _tool="" _key="" _val="" _state="" _out="" _rc=0
+    local _u="" _line=""
+    local -a _units=()
+
+    LOG_BUFFER=()
+    add_output_line "[INFO] === Disable Anti-Spam Live and Remove Cyren ==="
+    if [[ -z "${_root}" || "${_root}" == "/" ]]; then
+        add_output_line "[FAIL] Refusing unsafe IceWarp root '${_root}'."
+        show_pane "Failed"
+        return 1
+    fi
+    _root="${_root%/}"
+    _cyren="${_root}/cyren"
+    add_output_line "[INFO] Cyren directory: ${_cyren}"
+
+    if [[ ! -e "${_cyren}" && ! -L "${_cyren}" ]]; then
+        add_output_line "[OK] Cyren is already absent (${_cyren} does not exist) - nothing to do."
+        show_pane "Already absent"
+        return 0
+    fi
+    if [[ -L "${_cyren}" ]]; then
+        add_output_line "[FAIL] ${_cyren} is a symlink - refusing to remove it."
+        show_pane "Failed"
+        return 1
+    fi
+    if [[ ! -d "${_cyren}" ]]; then
+        add_output_line "[FAIL] ${_cyren} exists but is not a directory - refusing to touch it."
+        show_pane "Failed"
+        return 1
+    fi
+
+    add_output_line "[INFO] Anti-Spam Live will be disabled (C_AS_Live_Enable=0)."
+    add_output_line "[INFO] Only Cyren processes (ctasd, ctipd) are stopped; the"
+    add_output_line "[INFO] Anti-Spam rules and Sophos Antivirus are not changed."
+    add_output_line "[WARN] ${_cyren} will be PERMANENTLY removed after the stop succeeds."
+    show_pane "Confirm"
+    if ! tui_confirm "Disable Anti-Spam Live and remove ${_cyren}?"; then
+        add_output_line "[INFO] Cancelled - no setting, service or file was changed."
+        show_pane "Cancelled"
+        return 2
+    fi
+
+    # ---- 1. locate tool.sh and identify the Anti-Spam Live property --------
+    if ! _tool="$(icewarp_tool)"; then
+        add_output_line "[FAIL] tool.sh not found under ${_root} or on PATH."
+        add_output_line "[FAIL] Anti-Spam Live was not changed; ${_cyren} was NOT removed."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[INFO] IceWarp tool: ${_tool}"
+
+    _val=""
+    if _val="$(_iw_get_raw "${_tool}" "C_AS_Live_Enable")"; then
+        _key="C_AS_Live_Enable"
+    elif _val="$(_iw_get_raw "${_tool}" "C_AS_CommTouch")"; then
+        _key="C_AS_CommTouch"
+        add_output_line "[INFO] C_AS_Live_Enable is not exposed by this build;"
+        add_output_line "[INFO] using its documented alias C_AS_CommTouch."
+    else
+        add_output_line "[FAIL] Could not read Anti-Spam Live (C_AS_Live_Enable) through tool.sh."
+        add_output_line "[FAIL] Nothing further was changed; ${_cyren} was NOT removed."
+        show_pane "Failed"
+        return 1
+    fi
+    _state="$(_cyren_as_live_state "${_val}")"
+    if [[ "${_state}" == "unknown" ]]; then
+        add_output_line "[FAIL] ${_key} returned an unrecognised value: '${_val}'"
+        add_output_line "[FAIL] Refusing to guess; ${_cyren} was NOT removed."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[INFO] ${_key} = ${_val} (${_state})"
+
+    if [[ "${_state}" == "on" ]]; then
+        add_output_line "[INFO] Disabling Anti-Spam Live: ${_key} = 0"
+        _rc=0
+        _out="$(iw_run_tool "${_tool}" set system "${_key}" "0")" || _rc=$?
+        if (( _rc != 0 )) || printf '%s\n' "${_out}" | grep -qiE 'not found|save problem|failed|error'; then
+            add_output_line "[FAIL] tool.sh could not set ${_key} = 0."
+            [[ -n "${_out}" ]] && add_output_line "[INFO] ${_out}"
+            add_output_line "[FAIL] Anti-Spam Live was not disabled; ${_cyren} was NOT removed."
+            show_pane "Failed"
+            return 1
+        fi
+        _val="$(_iw_get_raw "${_tool}" "${_key}")" || _val="__READ_FAILED__"
+        if [[ "$(_cyren_as_live_state "${_val}")" != "off" ]]; then
+            add_output_line "[FAIL] ${_key} did not read back disabled (read '${_val}')."
+            add_output_line "[FAIL] ${_cyren} was NOT removed."
+            show_pane "Failed"
+            return 1
+        fi
+        add_output_line "[OK] Anti-Spam Live disabled and verified (${_key} = ${_val})."
+    else
+        add_output_line "[OK] Anti-Spam Live is already disabled (${_key} = ${_val}) - not modified."
+    fi
+
+    # ---- 2. disable and stop every Cyren-specific systemd unit -------------
+    while IFS= read -r _u; do
+        [[ -n "${_u}" ]] && _units+=("${_u}")
+    done < <(_cyren_units)
+    if (( ${#_units[@]} == 0 )); then
+        add_output_line "[INFO] No Cyren systemd units were found."
+    else
+        for _u in "${_units[@]}"; do
+            if ! _cyren_disable_unit "${_u}"; then
+                add_output_line "[FAIL] Stopping/disabling ${_u} failed; ${_cyren} was NOT removed."
+                show_pane "Failed"
+                return 1
+            fi
+        done
+    fi
+
+    # ---- 3. stop every Cyren process and prove it stayed stopped ------------
+    if ! _cyren_stop_processes "${_cyren}"; then
+        add_output_line "[FAIL] Cyren processes could not be stopped; ${_cyren} was NOT removed."
+        show_pane "Failed"
+        return 1
+    fi
+
+    # ---- 4. verify the preconditions again immediately before deletion -----
+    _val="$(_iw_get_raw "${_tool}" "${_key}")" || _val="__READ_FAILED__"
+    if [[ "$(_cyren_as_live_state "${_val}")" != "off" ]]; then
+        add_output_line "[FAIL] ${_key} is not disabled ('${_val}') - ${_cyren} was NOT removed."
+        show_pane "Failed"
+        return 1
+    fi
+    for _u in "${_units[@]}"; do
+        if ! _cyren_unit_inactive_disabled "${_u}"; then
+            add_output_line "[FAIL] ${_u} is active or enabled again - ${_cyren} was NOT removed."
+            show_pane "Failed"
+            return 1
+        fi
+    done
+    if [[ -n "$(_cyren_live_rows "${_cyren}")" ]]; then
+        add_output_line "[FAIL] A Cyren process is running again - ${_cyren} was NOT removed."
+        show_pane "Failed"
+        return 1
+    fi
+    _out="$(_cyren_dir_dependents "${_cyren}")"
+    if [[ -n "${_out}" ]]; then
+        add_output_line "[FAIL] ${_cyren} is still referenced by a running process:"
+        while IFS= read -r _line; do
+            [[ -n "${_line}" ]] && add_output_line "       ${_line}"
+        done <<< "${_out}"
+        add_output_line "[FAIL] The directory was NOT removed."
+        show_pane "Failed"
+        return 1
+    fi
+    if _cyren_is_mountpoint "${_cyren}"; then
+        add_output_line "[FAIL] ${_cyren} is a mount point - refusing to delete it."
+        show_pane "Failed"
+        return 1
+    fi
+
+    # ---- 5. remove the directory only now -----------------------------------
+    add_output_line "[INFO] Removing ${_cyren} ..."
+    if ! rm -rf -- "${_cyren}" 2>/dev/null; then
+        add_output_line "[FAIL] Could not remove ${_cyren} (rm -rf failed)."
+        show_pane "Failed"
+        return 1
+    fi
+    if [[ -e "${_cyren}" || -L "${_cyren}" ]]; then
+        add_output_line "[FAIL] ${_cyren} still exists after removal."
+        show_pane "Failed"
+        return 1
+    fi
+
+    # ---- 6. post-operation verification --------------------------------------
+    _val="$(_iw_get_raw "${_tool}" "${_key}")" || _val="__READ_FAILED__"
+    if [[ "$(_cyren_as_live_state "${_val}")" != "off" ]]; then
+        add_output_line "[FAIL] Post-check: ${_key} is not disabled (read '${_val}')."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[OK] Verified Anti-Spam Live is disabled (${_key} = ${_val})."
+
+    for _u in "${_units[@]}"; do
+        if ! _cyren_unit_inactive_disabled "${_u}"; then
+            add_output_line "[FAIL] Post-check: ${_u} is active or enabled again."
+            show_pane "Failed"
+            return 1
+        fi
+    done
+    if (( ${#_units[@]} > 0 )); then
+        add_output_line "[OK] Verified Cyren systemd units are stopped and disabled: ${_units[*]}"
+    fi
+
+    if [[ -n "$(_cyren_live_rows "${_cyren}")" ]]; then
+        add_output_line "[FAIL] Post-check: Cyren processes are running again."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[OK] Verified no Cyren process (ctasd/ctipd) is running."
+
+    if [[ -e "${_cyren}" || -L "${_cyren}" ]]; then
+        add_output_line "[FAIL] Post-check: ${_cyren} still exists."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[OK] Verified ${_cyren} no longer exists."
+
+    add_output_line "[OK] Anti-Spam Live disabled and ${_cyren} removed."
+    show_pane "Cyren removed"
+    return 0
+}
+
 # ------------------------------------------------------------
 # run_with_mouse_off — wrap EVERY action execution.
 # Mouse reporting is disabled for the whole action so no escape sequence can
@@ -12874,6 +13374,7 @@ activate() {
         csf_install)    run_with_mouse_off install_csf ;;
         csf_config)     run_with_mouse_off configure_csf ;;
         rpc_config)     run_with_mouse_off action_configure_rpc ;;
+        antispam_cyren) run_with_mouse_off action_disable_antispam_live ;;
         web_ports)      run_with_mouse_off action_web_ports ;;
         nginx_install)  run_with_mouse_off install_nginx ;;
         nginx_config)   run_with_mouse_off configure_nginx ;;

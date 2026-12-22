@@ -72,6 +72,18 @@ up with a half-configured proxy.
 | 14 | **Install CSF** | Firewall, installed last so the build is not interrupted |
 | 15 | **Configure CSF** | Applies the IceWarp port set. Only 22/80/443 are public — the console shares 443 |
 | 16 | **RPC Access** | Sets the console DNS name and the trusted admin networks from the TUI, then reapplies Nginx |
+| 17 | **Disable Anti-Spam Live / Cyren** | Separate maintenance step, independent of the install order above (see below) |
+
+Item **17) Disable Anti-Spam Live / Cyren** asks for explicit confirmation
+before any change. If `/opt/icewarp/cyren` is already absent it reports that
+and exits without error. Otherwise it disables only IceWarp Anti-Spam Live
+(`C_AS_Live_Enable`, verified by read-back; other Anti-Spam rules and settings
+are untouched), stops only Cyren's `ctasd`/`ctipd` processes and any
+Cyren-specific systemd units, and removes `/opt/icewarp/cyren` only after the
+property is verified disabled, the processes/units are verified stopped and no
+live process still references the directory. Sophos Antivirus
+(`icewarp-sophos`) and its files are never stopped or removed. Any failure or
+unrecognised property value aborts with the directory left in place.
 
 Both **Install ModSecurity** and **Install Nginx** ask
 `Do you want to force a complete clean rebuild? (y/N)` when the component already
