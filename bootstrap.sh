@@ -5476,6 +5476,18 @@ proxy_first_apply() {
 
     add_output_line ""
 
+    # ---- 0. preflight: never move IceWarp off 80/443 without Nginx ----------
+    # Moving IceWarp to 8080/8443 and closing those ports in iptables before
+    # Nginx is installed leaves Webmail/WebAdmin unreachable.
+    if ! command -v nginx >/dev/null 2>&1; then
+        add_output_line "[FAIL] Nginx is not installed - refusing to move IceWarp off ports 80/443."
+        add_output_line "[INFO] Install the stack first: 10) Install ModSecurity -> 11) Configure ModSecurity -> 12) Install Nginx."
+        add_output_line "[INFO] Then re-run 9) Proxy-First Mode. Nothing was changed."
+        SVC_LAST=-100
+        show_pane "Nginx not installed"
+        return 1
+    fi
+
     # ---- 1. free port 80 in the configuration -------------------------------
     _ip="$(nginx_bind_ip)"
     if [[ -z "${_ip}" || "${_ip}" == "0.0.0.0" ]]; then

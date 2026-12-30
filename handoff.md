@@ -689,3 +689,43 @@ existed, so `systemctl disable --now` was not called. Exit code 0.
 
 - Only `bootstrap.sh` changed at runtime; `linux-agent.tar.gz` does not
   need rebuilding or re-uploading.
+
+## 10. Security-stack readiness audit & menu-9 guard (2026-12-30)
+
+### Verified install order (reconciled against actual code)
+
+1. **10) Install ModSecurity** — builds `libmodsecurity.so` into `/usr/local/lib` and connector into `/usr/src/ModSecurity-nginx`.
+2. **11) Configure ModSecurity** — extracts OWASP CRS and writes `/etc/nginx/modsec/modsec.conf` + exclusions.
+3. **12) Install Nginx** — compiles Nginx with `--add-dynamic-module=/usr/src/ModSecurity-nginx`; warns if IceWarp still holds 80/443 (answer `y` to compile without starting).
+4. **9) Proxy-First Mode** — **requires Nginx installed.** Moves IceWarp to 8080/8443, iptables-drops 8080/8443 from non-loopback, calls `configure_nginx`, starts Nginx, and verifies listeners.
+5. **13) Configure Nginx** — already called by menu 9; re-run standalone only after cert/domain changes.
+6. **14) Install CSF** — installs Perl deps + CSF/LFD.
+7. **15) Configure CSF** — snapshot / apply / verify / rollback (never exposes 8080/8443).
+8. **16) RPC Access** — configures console SNI + trusted admin IPs and reapplies Nginx.
+
+### Menu-9 safety guard added
+
+- **Defect:** `proxy_first_apply()` moved IceWarp to 8080/8443 and installed iptables DROP rules before calling `configure_nginx()`, with no check that `nginx` was installed.
+- **Fix:** added `command -v nginx` preflight at the top of `proxy_first_apply()`; if missing, refuses immediately without touching IceWarp, Nginx config, or firewall, and prints the verified install order (`10 -> 11 -> 12 -> 9`).
+- **Regression suite:** `tests/legacy/proxy_first_guard_test.sh` (**10 passed, 0 failed, 0 skipped**).
+
+### K-IceWarp live readiness audit (read-only, 2026-12-30)
+
+- **OS / CPU / Disk:** Rocky Linux 9.9, kernel `5.14.0-741.34.1.el9_9.x86_64`, **1 vCPU**, load `0.01/0.02/0.00`, `/` has **31G available** (14% used).
+- **RAM / Swap (BLOCKER for ModSecurity build):** **1653 MiB total RAM**, **789 MiB MemAvailable**, **0 swap**.
+- **OOM history (critical):**
+  - `dnf` OOM-killed **4 times on 2026-12-30** (00:59, 02:08, 03:21, 04:26 UTC; ~480 MiB anon-RSS each).
+  - `icewarp-sophos.service` (**`savdid`**) currently **failed (oom-kill)** since 2026-12-30 06:12:05 UTC (~470 MiB anon-RSS).
+- **Component state:** Nginx missing, ModSecurity library/connector/config/`.so` missing, CSF/LFD missing, all 9 build tools missing.
+- **Listeners:** IceWarp `control` owns `0.0.0.0:80` and `0.0.0.0:443` (plus 32000/32001/1080); mail ports 25/465/587/110/995/143/993/5060/5061 active; SSH on port 22.
+- **Firewall:** `iptables v1.8.10 (nf_tables)` (`iptables-legacy` missing); INPUT policy ACCEPT, zero rules.
+- **Recommendation before building:** add **>= 2–4 GiB swap** (or upgrade RAM to >= 4 GiB) before running menu 10/12. Do **not** start the ModSecurity build on 1653 MiB / 0 swap.
+
+### Full test suite (Windows Git Bash)
+
+- `bash -n bootstrap.sh` → pass
+- `bash -n tests/legacy/proxy_first_guard_test.sh` → pass
+- `git diff --check` → pass
+- `./tests/legacy/proxy_first_guard_test.sh` → **10 passed, 0 failed, 0 skipped**
+- `./tests/run.sh` → **SUITES: 27 passed, 1 failed** (`legacy/bundle_extract_test.sh`, rc=6, pre-existing missing `enc.zip`); **TESTS: 996 passed, 6 failed, 9 skipped**.
+- **Live changes:** none (strictly read-only on K-IceWarp).

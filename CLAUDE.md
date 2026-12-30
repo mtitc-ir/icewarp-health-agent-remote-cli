@@ -239,7 +239,7 @@ other; running them out of order leaves a half-configured proxy.
 
 | # | Item | Why the order matters |
 |---|------|-----------------------|
-| 9 | Proxy-First Mode | Frees port 80 from Nginx's wildcard listener, stops Nginx, clears the global bind, moves `Control_Port/SSLPort` to 8080/8443 through `tool.sh`, restarts IceWarp if the ports changed, **iptables-drops 8080/8443 from non-loopback** (`! -i lo`), writes the vhost + stream block, starts Nginx and verifies the listener set. One action: rewire, restart, verify. Run it before/with Configure Nginx. |
+| 9 | Proxy-First Mode | **Run AFTER menus 10, 11, and 12.** Preflight refuses to move IceWarp off 80/443 unless `nginx` is installed. Then frees port 80 from Nginx's wildcard listener, stops Nginx, clears the global bind, moves `Control_Port/SSLPort` to 8080/8443 through `tool.sh`, restarts IceWarp if the ports changed, **iptables-drops 8080/8443 from non-loopback** (`! -i lo`), calls `configure_nginx`, starts Nginx and verifies the listener set. |
 | 10 | Install ModSecurity | Builds `libmodsecurity.so` into `/usr/local/lib` and installs the connector at `/usr/src/ModSecurity-nginx`. |
 | 11 | Configure ModSecurity | Writes `modsec.conf` + CRS before the vhost references them. |
 | 12 | Install Nginx | Compiles Nginx **with** `--add-dynamic-module=/usr/src/ModSecurity-nginx`, so the connector must already exist. |

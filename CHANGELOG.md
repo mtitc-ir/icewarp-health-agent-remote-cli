@@ -5,6 +5,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Menu 9 (`proxy_first_apply`) preflight guard for missing Nginx.**
+  Previously, running menu 9 before Nginx was installed would move IceWarp
+  to ports 8080/8443, close those ports with iptables, and only then fail in
+  `configure_nginx`, leaving Webmail/WebAdmin offline. `proxy_first_apply`
+  now checks `command -v nginx` before modifying anything and fails cleanly
+  with the verified install order (`10 -> 11 -> 12 -> 9`). Added regression
+  suite `tests/legacy/proxy_first_guard_test.sh` (10 assertions) and
+  reconciled the install order in `CLAUDE.md`, `README.md`, and
+  `handoff.md`.
+
 ### Changed
 
 - **Allow multiple IceWarp system administrators (menu item 18, option 3).**

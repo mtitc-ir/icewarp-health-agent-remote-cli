@@ -59,16 +59,15 @@ copy the files into the IceWarp console yourself.
 
 ### Security Modules — install order matters
 
-Run these in order. Each step depends on the previous one; out of order you end
-up with a half-configured proxy.
+Run these in the **actual dependency order**: **`10 → 11 → 12 → 9 → 13 (optional re-run) → 14 → 15 → 16`**. Menu **9** requires Nginx to already be installed (it refuses to move IceWarp off 80/443 if `nginx` is missing).
 
 | # | Menu item | What it does |
 |---|-----------|--------------|
-| 9 | **Proxy-First Mode** | Frees port 80 from Nginx's wildcard listener, stops Nginx, **clears** the global `BindIPAddress` (empty keeps mail on every address), moves `Control_Port/SSLPort` to 8080/8443 through `tool.sh`, restarts only the control service, then **iptables-drops 8080/8443 from non-loopback**. One action: rewire, restart, verify |
 | 10 | **Install ModSecurity** | Builds `libmodsecurity` into `/usr/local/lib` and the Nginx connector into `/usr/src/ModSecurity-nginx` |
 | 11 | **Configure ModSecurity** | Writes `/etc/nginx/modsec/modsec.conf` + the OWASP CRS |
-| 12 | **Install Nginx** | Builds Nginx with `--add-dynamic-module=/usr/src/ModSecurity-nginx`, then saves `ngx_http_modsecurity_module.so` to `/etc/nginx/modules/` |
-| 13 | **Configure Nginx** | Writes the vhost, loads the module, registers the library with the linker, creates cache dirs, verifies 80 + 443 |
+| 12 | **Install Nginx** | Builds Nginx with `--add-dynamic-module=/usr/src/ModSecurity-nginx`, then saves `ngx_http_modsecurity_module.so` to `/etc/nginx/modules/` (warns if IceWarp still holds 80/443; answer `y` to compile without starting it) |
+| 9 | **Proxy-First Mode** | **Requires Nginx installed.** Frees port 80 from Nginx's wildcard listener, stops Nginx, **clears** the global `BindIPAddress` (empty keeps mail on every address), moves `Control_Port/SSLPort` to 8080/8443 through `tool.sh`, restarts only the control service, **iptables-drops 8080/8443 from non-loopback**, then calls `configure_nginx` and verifies all listeners |
+| 13 | **Configure Nginx** | Already called by menu 9; re-run standalone after certificate/domain changes to rewrite the vhost, load the module, register the linker path, create cache dirs, and verify 80 + 443 |
 | 14 | **Install CSF** | Firewall, installed last so the build is not interrupted |
 | 15 | **Configure CSF** | Applies the IceWarp port set. Only 22/80/443 are public — the console shares 443 |
 | 16 | **RPC Access** | Sets the console DNS name and the trusted admin networks from the TUI, then reapplies Nginx |
