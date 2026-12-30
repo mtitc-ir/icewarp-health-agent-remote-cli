@@ -7,6 +7,23 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Focused review fixes for menu item 18 (Manage IceWarp Administrator Account).**
+  Added `u_webadmin` and `<u_fullmailboxpath>/adminperm.dat` checks so
+  restricted system administrators are distinguished from unrestricted ones
+  (`adminperm.dat` can restrict even `u_admin=1` per the IceWarp manual).
+  Restricted option 2 (change/reset password) to eligible system administrators
+  (`u_admin=1`, `u_domainadmin=0`, `u_webadmin=0`); domain and web
+  administrators are listed as excluded and cannot be selected. Replaced the
+  misleading "Password changed and verified" message with honest reporting:
+  `tool.sh` accepted the update and flags remained unchanged, but login with
+  the new password is not independently verified (`tool.sh` has no safe
+  auth-check command). Tightened creation verification to require
+  `u_admin=1`, `u_domainadmin=0`, `u_webadmin=0`, `u_accountdisabled=0`,
+  and `adminperm.dat` absent. Expanded `tests/legacy/admin_account_test.sh`
+  to 145 assertions and confirmed `prompt_secret()` on Rocky Linux 9 via a
+  safe PTY sentinel+ESC test (no echo, cancelled rc 1, cleared buffer, not in
+  `LOG_BUFFER`).
+
 - **Manage IceWarp Administrator Account (Bootstrap menu item 18).** A
   root-only TUI submenu (check status / change or reset an existing
   administrator password / create a system administrator only if none exists /

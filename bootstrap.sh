@@ -13342,13 +13342,22 @@ action_disable_antispam_live() {
 #
 # Account model (verified on IceWarp 14.3.0.16, Rocky 9.9, and in the
 # installed manual / API help):
-#   u_admin=1        Administrator permissions  -> system administrator
-#   u_domainadmin=1  Domain administrator permissions
+#   u_admin=1        Administrator permissions (system admin class)
+#   u_domainadmin=1  Domain administrator permissions (NOT system admin)
+#   u_webadmin=1     Web administrator permission (NOT full system admin)
+#   adminperm.dat    in <u_fullmailboxpath> can restrict even u_admin=1
+#                    accounts (manual: "Domain Admin Rights - adminperm.dat").
 #   a_admintype      is exposed by the API help, but returns empty on this
 #                    build for every account; it is never used as a decision.
 # The live primary-domain account admin@designhost.ir has u_admin=1,
-# u_domainadmin=0, u_domainadmin_rights=... and is d_adminemail of its domain,
-# so u_admin=1 is the system-administrator flag here.
+# u_domainadmin=0, u_webadmin=0, u_accountdisabled=0, no adminperm.dat, and
+# is d_adminemail of its domain.
+#
+# Password verification limitation:
+#   tool.sh has no safe authentication-check command (only check ... passpolicy).
+#   AuthenticateUser exists only in the COM/PHP/XML-RPC API, not tool.sh.
+#   Therefore password changes report only that tool.sh accepted the update
+#   and flags remained unchanged; login is NOT independently verified.
 #
 # Supported write mechanism (manual, "IceWarp Server Databases"):
 #   tool create account <email> u_name <name> u_password <pw> u_admin 1
@@ -13371,23 +13380,30 @@ _admin_is_root() {
 }
 
 _admin_kind_from_flags() {
-    local _k="${1:-0}|${2:-0}"
-    case "${_k}" in
-        "1|0") printf 'server' ;;
-        "0|1") printf 'domain' ;;
-        "1|1") printf 'both' ;;
-        "0|0") printf 'user' ;;
-        *)     printf 'unknown' ;;
-    esac
+    local _ua="${1:-}" _da="${2:-}" _wa="${3:-0}" _rest="${4:-0}"
+    [[ "${_ua}" =~ ^[01]$ && "${_da}" =~ ^[01]$ && "${_wa}" =~ ^[01]$ && "${_rest}" =~ ^[01]$ ]] || {
+        printf 'unknown'
+        return 0
+    }
+    if [[ "${_ua}" == "1" && "${_da}" == "1" ]]; then printf 'both'; return 0; fi
+    if [[ "${_ua}" == "1" && "${_wa}" == "1" ]]; then printf 'server_web'; return 0; fi
+    if [[ "${_ua}" == "1" && "${_rest}" == "1" ]]; then printf 'server_restricted'; return 0; fi
+    if [[ "${_ua}" == "1" ]]; then printf 'server'; return 0; fi
+    if [[ "${_da}" == "1" ]]; then printf 'domain'; return 0; fi
+    if [[ "${_wa}" == "1" ]]; then printf 'web'; return 0; fi
+    printf 'user'
 }
 
 _admin_kind_label() {
     case "${1:-unknown}" in
-        server) printf 'System administrator' ;;
-        domain) printf 'Domain administrator' ;;
-        both)   printf 'System and domain administrator' ;;
-        user)   printf 'Plain user' ;;
-        *)      printf 'Unknown administrator type' ;;
+        server)            printf 'System administrator (unrestricted)' ;;
+        server_restricted) printf 'System administrator (restricted by adminperm.dat)' ;;
+        server_web)        printf 'System and web administrator' ;;
+        both)              printf 'System and domain administrator' ;;
+        domain)            printf 'Domain administrator' ;;
+        web)               printf 'Web administrator' ;;
+        user)              printf 'Plain user' ;;
+        *)                 printf 'Unknown administrator type' ;;
     esac
 }
 
@@ -13522,12 +13538,41 @@ _admin_read_policy() {
     return 0
 }
 
-# _admin_list_admins <tool> - print one "email|u_admin|u_domainadmin|u_accountdisabled"
-# row per account that has u_admin=1 or u_domainadmin=1. Nothing printed means
+# _admin_has_adminperm <tool> <email> - check whether <u_fullmailboxpath>/adminperm.dat
+# exists for this account. Per the IceWarp manual, adminperm.dat can restrict
+# even a u_admin=1 server administrator.
+# rc 0 = present (restricted), 1 = absent (unrestricted), 2 = path unavailable.
+_admin_has_adminperm() {
+    local _tool="${1:-}" _email="${2:-}" _out="" _rc=0 _line="" _path=""
+    _out="$(iw_run_tool "${_tool}" get account "${_email}" u_fullmailboxpath 2>&1)" || _rc=$?
+    (( _rc == 0 )) || return 2
+    if printf '%s\n' "${_out}" | grep -qE '^Account .* not found|save problem|^Error|^Failed|Property [^ ]+ not found'; then
+        return 2
+    fi
+    while IFS= read -r _line; do
+        _line="${_line%$'\r'}"
+        case "${_line}" in
+            u_fullmailboxpath:*)
+                _path="${_line#u_fullmailboxpath:}"
+                _path="${_path#"${_path%%[![:space:]]*}"}"
+                _path="${_path%"${_path##*[![:space:]]}"}"
+                ;;
+        esac
+    done <<< "${_out}"
+    [[ -n "${_path}" ]] || return 2
+    if [[ -e "${_path%/}/adminperm.dat" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# _admin_list_admins <tool> - print one
+# "email|u_admin|u_domainadmin|u_webadmin|u_accountdisabled" row per account
+# that has u_admin=1, u_domainadmin=1 or u_webadmin=1. Nothing printed means
 # "no administrator accounts", not a failure. rc 1 = could not read.
 _admin_list_admins() {
-    local _tool="${1:-}" _out="" _rc=0 _line="" _cur="" _ua="" _da="" _dis="" _v=""
-    _out="$(iw_run_tool "${_tool}" get account "*@*" u_admin u_domainadmin u_accountdisabled 2>&1)" || _rc=$?
+    local _tool="${1:-}" _out="" _rc=0 _line="" _cur="" _ua="" _da="" _wa="" _dis="" _v=""
+    _out="$(iw_run_tool "${_tool}" get account "*@*" u_admin u_domainadmin u_webadmin u_accountdisabled 2>&1)" || _rc=$?
     if (( _rc != 0 )); then return 1; fi
     if printf '%s\n' "${_out}" | grep -qE 'save problem|^Error|^Failed|Property [^ ]+ not found'; then return 1; fi
     while IFS= read -r _line; do
@@ -13538,27 +13583,29 @@ _admin_list_admins() {
                 _v="${_line#*[:=]}"; _ua="${_v// /}" ;;
             u_domainadmin:*|u_domainadmin=*)
                 _v="${_line#*[:=]}"; _da="${_v// /}" ;;
+            u_webadmin:*|u_webadmin=*)
+                _v="${_line#*[:=]}"; _wa="${_v// /}" ;;
             u_accountdisabled:*|u_accountdisabled=*)
                 _v="${_line#*[:=]}"; _dis="${_v// /}" ;;
             *)
-                if [[ -n "${_cur}" ]] && { [[ "${_ua}" == "1" ]] || [[ "${_da}" == "1" ]]; }; then
-                    printf '%s|%s|%s|%s\n' "${_cur}" "${_ua:-0}" "${_da:-0}" "${_dis:-0}"
+                if [[ -n "${_cur}" ]] && { [[ "${_ua}" == "1" ]] || [[ "${_da}" == "1" ]] || [[ "${_wa}" == "1" ]]; }; then
+                    printf '%s|%s|%s|%s|%s\n' "${_cur}" "${_ua:-0}" "${_da:-0}" "${_wa:-0}" "${_dis:-0}"
                 fi
-                _cur="${_line##* }"; _ua=""; _da=""; _dis="" ;;
+                _cur="${_line##* }"; _ua=""; _da=""; _wa=""; _dis="" ;;
         esac
     done <<< "${_out}"
-    if [[ -n "${_cur}" ]] && { [[ "${_ua}" == "1" ]] || [[ "${_da}" == "1" ]]; }; then
-        printf '%s|%s|%s|%s\n' "${_cur}" "${_ua:-0}" "${_da:-0}" "${_dis:-0}"
+    if [[ -n "${_cur}" ]] && { [[ "${_ua}" == "1" ]] || [[ "${_da}" == "1" ]] || [[ "${_wa}" == "1" ]]; }; then
+        printf '%s|%s|%s|%s|%s\n' "${_cur}" "${_ua:-0}" "${_da:-0}" "${_wa:-0}" "${_dis:-0}"
     fi
     return 0
 }
 
-# _admin_get_flags <tool> <email> - print u_admin|u_domainadmin|u_accountdisabled.
+# _admin_get_flags <tool> <email> - print u_admin|u_domainadmin|u_webadmin|u_accountdisabled.
 # rc 0 = found, 3 = account not found, 1 = unreadable/invalid answer (fail closed).
 _admin_get_flags() {
     local _tool="${1:-}" _email="${2:-}" _out="" _rc=0 _line="" _v=""
-    local _ua="" _da="" _dis=""
-    _out="$(iw_run_tool "${_tool}" get account "${_email}" u_admin u_domainadmin u_accountdisabled 2>&1)" || _rc=$?
+    local _ua="" _da="" _wa="" _dis=""
+    _out="$(iw_run_tool "${_tool}" get account "${_email}" u_admin u_domainadmin u_webadmin u_accountdisabled 2>&1)" || _rc=$?
     if printf '%s\n' "${_out}" | grep -qE '^Account .* not found'; then return 3; fi
     if (( _rc != 0 )); then return 1; fi
     if printf '%s\n' "${_out}" | grep -qE 'save problem|^Error|^Failed|Property [^ ]+ not found'; then return 1; fi
@@ -13567,11 +13614,12 @@ _admin_get_flags() {
         case "${_line}" in
             u_admin:*)             _v="${_line#u_admin:}"; _ua="${_v// /}" ;;
             u_domainadmin:*)       _v="${_line#u_domainadmin:}"; _da="${_v// /}" ;;
+            u_webadmin:*)          _v="${_line#u_webadmin:}"; _wa="${_v// /}" ;;
             u_accountdisabled:*)   _v="${_line#u_accountdisabled:}"; _dis="${_v// /}" ;;
         esac
     done <<< "${_out}"
-    [[ "${_ua}" =~ ^[01]$ && "${_da}" =~ ^[01]$ && "${_dis}" =~ ^[01]$ ]] || return 1
-    printf '%s|%s|%s' "${_ua}" "${_da}" "${_dis}"
+    [[ "${_ua}" =~ ^[01]$ && "${_da}" =~ ^[01]$ && "${_wa}" =~ ^[01]$ && "${_dis}" =~ ^[01]$ ]] || return 1
+    printf '%s|%s|%s|%s' "${_ua}" "${_da}" "${_wa}" "${_dis}"
     return 0
 }
 
@@ -13630,8 +13678,9 @@ prompt_secret() {
 }
 
 _adm_action_status() {
-    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _dis="" _role=""
-    local _sys=0 _dom=0 _disa=0
+    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _wa="" _dis="" _role=""
+    local _perm_rc=0 _rest="0" _perm_note=""
+    local _sys=0 _sys_rest=0 _dom=0 _web=0 _disa=0
     LOG_BUFFER=()
     add_output_line "[INFO] === IceWarp Administrator Account Status ==="
     if ! _tool="$(icewarp_tool)"; then
@@ -13651,26 +13700,40 @@ _adm_action_status() {
         show_pane "Ready"
         return 0
     fi
-    while IFS='|' read -r _email _ua _da _dis; do
+    while IFS='|' read -r _email _ua _da _wa _dis; do
         [[ -n "${_email}" ]] || continue
-        _role="$(_admin_kind_from_flags "${_ua}" "${_da}")"
-        add_output_line "[INFO] ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, u_accountdisabled=${_dis})"
-    done <<< "${_rows}"
-    # Second pass for counters (kept separate so the listing order is obvious).
-    while IFS='|' read -r _email _ua _da _dis; do
-        [[ -n "${_email}" ]] || continue
-        [[ "${_ua}" == "1" ]] && _sys=$(( _sys + 1 ))
-        if [[ "${_ua}" == "0" && "${_da}" == "1" ]]; then _dom=$(( _dom + 1 )); fi
+        _rest="0"
+        _perm_note="adminperm.dat=absent"
+        if [[ "${_ua}" == "1" ]]; then
+            _admin_has_adminperm "${_tool}" "${_email}"
+            _perm_rc=$?
+            if (( _perm_rc == 0 )); then
+                _rest="1"
+                _perm_note="adminperm.dat=PRESENT"
+            elif (( _perm_rc == 2 )); then
+                _perm_note="adminperm.dat=unknown"
+            fi
+        fi
+        _role="$(_admin_kind_from_flags "${_ua}" "${_da}" "${_wa}" "${_rest}")"
+        add_output_line "[INFO] ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, u_webadmin=${_wa}, u_accountdisabled=${_dis}, ${_perm_note})"
+        case "${_role}" in
+            server)            _sys=$(( _sys + 1 )) ;;
+            server_restricted) _sys_rest=$(( _sys_rest + 1 )) ;;
+            domain)            _dom=$(( _dom + 1 )) ;;
+            web)               _web=$(( _web + 1 )) ;;
+        esac
         [[ "${_dis}" == "1" ]] && _disa=$(( _disa + 1 ))
     done <<< "${_rows}"
-    if [[ "${_sys}" == "0" ]]; then
+    if (( _sys == 0 && _sys_rest == 0 )); then
         add_output_line "[INFO] No IceWarp system administrator account was found."
-        add_output_line "[INFO] Domain administrators: ${_dom}; disabled administrators: ${_disa}."
+        add_output_line "[INFO] Domain administrators: ${_dom}; web administrators: ${_web}; disabled: ${_disa}."
         add_output_line "[INFO] No account was modified. Use option 3 to create a system administrator."
-    elif [[ "${_sys}" == "1" ]]; then
+    elif (( _sys == 1 && _sys_rest == 0 )); then
         add_output_line "[OK] 1 IceWarp system administrator account found. No account was modified."
+    elif (( _sys + _sys_rest == 1 )); then
+        add_output_line "[WARN] 1 system administrator found, but it is restricted by adminperm.dat. No account was modified."
     else
-        add_output_line "[WARN] ${_sys} IceWarp system administrator accounts found."
+        add_output_line "[WARN] $(( _sys + _sys_rest )) IceWarp system administrator accounts found (${_sys_rest} restricted by adminperm.dat)."
         add_output_line "[INFO] No account was modified. Use option 2 to choose one account explicitly."
     fi
     show_pane "Ready"
@@ -13678,13 +13741,14 @@ _adm_action_status() {
 }
 
 _adm_action_change() {
-    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _dis="" _role=""
+    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _wa="" _dis="" _role=""
+    local _perm_rc=0 _rest="0" _excluded=0
     local _sel="" _i=0 _n=0 _pre="" _after="" _grc=0 _policy="" _rc=0
     local _enable="" _min="" _digits="" _nonal="" _useralias="" _alpha="" _upper=""
     local _pw="" _pw2="" _cmd="" _safe_out="" _one=""
     local -a _e=() _f=() _r=()
     LOG_BUFFER=()
-    add_output_line "[INFO] === Change / Reset an Administrator Password ==="
+    add_output_line "[INFO] === Change / Reset a System Administrator Password ==="
     if ! _tool="$(icewarp_tool)"; then
         add_output_line "[FAIL] IceWarp tool.sh was not found; no password was changed."
         show_pane "Failed"
@@ -13696,25 +13760,41 @@ _adm_action_change() {
         return 1
     fi
     if [[ -z "${_rows}" ]]; then
-        add_output_line "[FAIL] No IceWarp administrator account was found; use option 3 to create one."
+        add_output_line "[FAIL] No IceWarp system administrator account was found; use option 3 to create one."
         show_pane "Failed"
         return 1
     fi
-    while IFS='|' read -r _email _ua _da _dis; do
+    while IFS='|' read -r _email _ua _da _wa _dis; do
         [[ -n "${_email}" ]] || continue
-        _role="$(_admin_kind_from_flags "${_ua}" "${_da}")"
-        _e+=("${_email}"); _f+=("${_ua}|${_da}|${_dis}"); _r+=("${_role}")
+        _rest="0"
+        if [[ "${_ua}" == "1" ]]; then
+            _admin_has_adminperm "${_tool}" "${_email}"
+            _perm_rc=$?
+            (( _perm_rc == 0 )) && _rest="1"
+        fi
+        _role="$(_admin_kind_from_flags "${_ua}" "${_da}" "${_wa}" "${_rest}")"
+        if [[ "${_role}" != "server" && "${_role}" != "server_restricted" ]]; then
+            _excluded=$(( _excluded + 1 ))
+            add_output_line "[INFO] Excluded (not a system administrator): ${_email} - $(_admin_kind_label "${_role}")"
+            continue
+        fi
+        _e+=("${_email}"); _f+=("${_ua}|${_da}|${_wa}|${_dis}"); _r+=("${_role}")
         _n=$(( _n + 1 ))
-        add_output_line "[INFO] ${_n}) ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, disabled=${_dis})"
+        add_output_line "[INFO] ${_n}) ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, u_webadmin=${_wa}, disabled=${_dis})"
     done <<< "${_rows}"
+    if (( _n == 0 )); then
+        add_output_line "[FAIL] No eligible IceWarp system administrator account was found (domain/web administrators are excluded)."
+        show_pane "Failed"
+        return 1
+    fi
     if (( _n == 1 )); then
         _email="${_e[0]}"
         _pre="${_f[0]}"
         _role="${_r[0]}"
     else
         add_output_line ""
-        add_output_line "[INFO] More than one administrator exists - you must choose one."
-        add_output_line "Select an administrator account (number or email):"
+        add_output_line "[INFO] More than one system administrator exists - you must choose one."
+        add_output_line "Select a system administrator account (number or email):"
         show_pane "Select administrator"
         if ! prompt_input "Selection: " _sel; then
             add_output_line "[INFO] Cancelled - nothing was changed."
@@ -13729,7 +13809,7 @@ _adm_action_change() {
             done
         fi
         if [[ -z "${_email}" ]]; then
-            add_output_line "[FAIL] Invalid administrator selection - nothing was changed."
+            add_output_line "[FAIL] Invalid system administrator selection - nothing was changed."
             show_pane "Cancelled"
             return 2
         fi
@@ -13804,15 +13884,16 @@ _adm_action_change() {
         show_pane "Failed"
         return 1
     fi
-    add_output_line "[OK] Password changed and verified for ${_email}. Administrator flags are unchanged."
-    add_output_line "[INFO] The new password was not displayed, logged or stored."
+    add_output_line "[OK] tool.sh accepted the password update for ${_email} and administrator flags remained unchanged."
+    add_output_line "[INFO] Authentication with the new password was not independently verified (tool.sh provides no safe password-verification command)."
+    add_output_line "[INFO] Verify login in IceWarp Console / WebAdmin. The new password was not displayed, logged or stored."
     show_pane "Done"
     return 0
 }
 
 _adm_action_create() {
-    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _dis="" _names=""
-    local _sel="" _existing="" _erc=0 _local="" _pre="" _after="" _grc=0 _policy="" _rc=0
+    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _wa="" _dis="" _names=""
+    local _sel="" _existing="" _erc=0 _local="" _pre="" _after="" _grc=0 _perm_rc=0 _policy="" _rc=0
     local _enable="" _min="" _digits="" _nonal="" _useralias="" _alpha="" _upper=""
     local _pw="" _pw2="" _cmd="" _safe_out="" _one=""
     local _has_sys=0
@@ -13828,7 +13909,7 @@ _adm_action_create() {
         show_pane "Failed"
         return 1
     fi
-    while IFS='|' read -r _email _ua _da _dis; do
+    while IFS='|' read -r _email _ua _da _wa _dis; do
         [[ -n "${_email}" ]] || continue
         if [[ "${_ua}" == "1" ]]; then
             _has_sys=1
@@ -13935,15 +14016,23 @@ _adm_action_create() {
         show_pane "Failed"
         return 1
     fi
-    IFS='|' read -r _ua _da _dis <<< "${_after}"
-    if [[ "${_ua}" != "1" || "${_dis}" != "0" ]]; then
-        add_output_line "[FAIL] Verification failed: ${_email} does not have the expected system-administrator state (u_admin=${_ua}, u_domainadmin=${_da}, disabled=${_dis})."
+    IFS='|' read -r _ua _da _wa _dis <<< "${_after}"
+    if [[ "${_ua}" != "1" || "${_da}" != "0" || "${_wa}" != "0" || "${_dis}" != "0" ]]; then
+        add_output_line "[FAIL] Verification failed: ${_email} does not have the expected unrestricted system-administrator flags (u_admin=${_ua}, u_domainadmin=${_da}, u_webadmin=${_wa}, disabled=${_dis})."
         add_output_line "[WARN] Check the account in IceWarp Console; it may have been created without the expected rights."
         show_pane "Failed"
         return 1
     fi
-    add_output_line "[OK] System administrator ${_email} created and verified (u_admin=1)."
-    add_output_line "[INFO] The password was not displayed, logged or stored."
+    _admin_has_adminperm "${_tool}" "${_email}"
+    _perm_rc=$?
+    if (( _perm_rc != 1 )); then
+        add_output_line "[FAIL] Verification failed: could not confirm ${_email} is unrestricted (adminperm.dat check rc=${_perm_rc})."
+        add_output_line "[WARN] Check ${_email} in IceWarp Console before relying on it."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[OK] System administrator ${_email} created and verified (u_admin=1, u_domainadmin=0, u_webadmin=0, disabled=0, no adminperm.dat)."
+    add_output_line "[INFO] Authentication with the new password was not independently verified. The password was not displayed, logged or stored."
     show_pane "Done"
     return 0
 }

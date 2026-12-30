@@ -553,6 +553,66 @@ existed, so `systemctl disable --now` was not called. Exit code 0.
     `firewall/rollback_coordination_test.sh` (read-only directory permissions
     on Windows mount).
 
+### Focused review addendum (2026-12-30, after commit 7768ba2)
+
+- **Role model & permission checks (IceWarp 14.3.0.16, K-IceWarp):**
+  - `u_admin=1` = Administrator permissions (system-admin class);
+    `u_domainadmin=1` = Domain administrator; `u_webadmin=1` = Web
+    administrator; `u_gatewayadmin=1` = Gateway admin; `u_spamadmin=1` = Spam
+    admin; `a_admintype` returns empty for every account and is never used.
+  - Per the installed manual (`Domain Admin Rights - adminperm.dat.htm`),
+    `<u_fullmailboxpath>/adminperm.dat` can restrict **even a `u_admin=1`
+    server administrator**. On K-IceWarp, `admin@designhost.ir` has
+    `u_admin=1`, `u_domainadmin=0`, `u_webadmin=0`,
+    `u_accountdisabled=0`, `u_domainadmin_rights` empty,
+    `d_domainadmin_rights` empty, `c_domainadmin_rights` empty, and no
+    `adminperm.dat` or `domain.dat` anywhere under `/opt/icewarp/config`
+    or `/opt/icewarp/mail`.
+  - `_admin_has_adminperm()` checks `<u_fullmailboxpath>/adminperm.dat`
+    (rc 0 present / restricted, rc 1 absent / unrestricted, rc 2 path
+    unavailable). `_admin_kind_from_flags()` now classifies `server`,
+    `server_restricted`, `server_web`, `both`, `domain`, `web`,
+    `user`, and `unknown`.
+- **Password-change scope:** option 2 now restricts selection to eligible
+  system administrators (`server` / `server_restricted`, i.e.
+  `u_admin=1`, `u_domainadmin=0`, `u_webadmin=0`). Domain
+  administrators, web-only administrators, and mixed-flag accounts are listed
+  as excluded and cannot be selected (even by email).
+- **Honest password-change verification:** `tool.sh` provides no safe
+  authentication-verification command (only `check ... passpolicy`;
+  `AuthenticateUser` is COM/PHP/XML-RPC API-only). Option 2 no longer claims
+  "Password changed and verified"; it reports that `tool.sh` accepted the
+  password update and administrator flags remained unchanged, and that
+  authentication with the new password was **not independently verified**.
+- **Creation verification:** option 3 now requires `u_admin=1`,
+  `u_domainadmin=0`, `u_webadmin=0`, `u_accountdisabled=0`, and
+  `adminperm.dat` absent (`_admin_has_adminperm` rc 1), and states that
+  authentication with the new password was not independently verified.
+- **Probe account absence re-checked (read-only):**
+  `tool.sh get account 'auditprobe4@designhost.ir' u_admin` returned
+  `Account auditprobe4@designhost.ir not found.` (rc 3).
+- **Rocky Linux 9 hidden-input PTY test (K-IceWarp, safe sentinel + Esc):**
+  extracted `prompt_secret()` alone into `/tmp/prompt_secret_only.sh`,
+  drove it via Python `pty.openpty()` with a non-secret sentinel followed by
+  Esc, and deleted both temp files immediately. Results:
+  `ECHO_CONTAINS_SENTINEL=no`, `PS_RC=1`, `RES_EMPTY=yes`,
+  `LOG_CONTAINS_SENTINEL=no`.
+- **Updated test results (Windows Git Bash):**
+  - `bash -n bootstrap.sh` → pass
+  - `bash -n tests/legacy/admin_account_test.sh` → pass
+  - `./tests/legacy/admin_account_test.sh` → **145 passed, 0 failed, 0 skipped**
+  - `./tests/run.sh` → **SUITES: 26 passed, 1 failed**;
+    **TESTS: 944 passed, 6 failed, 8 skipped**.
+    - Pre-existing unrelated failure: `legacy/bundle_extract_test.sh` (rc=6,
+      missing untracked fixture `enc.zip`).
+    - Environmental skips (8): 7 in `firewall/flock_linux_test.sh` (no
+      util-linux `flock` on Git Bash) and 1 in
+      `firewall/rollback_coordination_test.sh` (read-only directory
+      permissions on Windows mount).
+- **Live changes:** none. No real administrator password or account was
+  modified, no IceWarp setting was changed, no service was restarted, no reboot
+  and no deployment occurred.
+
 ### Upload note
 
 - Only `bootstrap.sh` changed at runtime; `linux-agent.tar.gz` does not
