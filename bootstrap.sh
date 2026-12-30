@@ -13381,13 +13381,18 @@ _admin_is_root() {
 
 _admin_kind_from_flags() {
     local _ua="${1:-}" _da="${2:-}" _wa="${3:-0}" _rest="${4:-0}"
-    [[ "${_ua}" =~ ^[01]$ && "${_da}" =~ ^[01]$ && "${_wa}" =~ ^[01]$ && "${_rest}" =~ ^[01]$ ]] || {
+    [[ "${_ua}" =~ ^[01]$ && "${_da}" =~ ^[01]$ && "${_wa}" =~ ^[01]$ ]] || {
         printf 'unknown'
         return 0
     }
+    case "${_rest}" in
+        0|1|2|unknown) ;;
+        *) printf 'unknown'; return 0 ;;
+    esac
     if [[ "${_ua}" == "1" && "${_da}" == "1" ]]; then printf 'both'; return 0; fi
     if [[ "${_ua}" == "1" && "${_wa}" == "1" ]]; then printf 'server_web'; return 0; fi
     if [[ "${_ua}" == "1" && "${_rest}" == "1" ]]; then printf 'server_restricted'; return 0; fi
+    if [[ "${_ua}" == "1" && ( "${_rest}" == "2" || "${_rest}" == "unknown" ) ]]; then printf 'server_unknown'; return 0; fi
     if [[ "${_ua}" == "1" ]]; then printf 'server'; return 0; fi
     if [[ "${_da}" == "1" ]]; then printf 'domain'; return 0; fi
     if [[ "${_wa}" == "1" ]]; then printf 'web'; return 0; fi
@@ -13398,6 +13403,7 @@ _admin_kind_label() {
     case "${1:-unknown}" in
         server)            printf 'System administrator (unrestricted)' ;;
         server_restricted) printf 'System administrator (restricted by adminperm.dat)' ;;
+        server_unknown)    printf 'System administrator (permission state unknown - adminperm.dat not verified)' ;;
         server_web)        printf 'System and web administrator' ;;
         both)              printf 'System and domain administrator' ;;
         domain)            printf 'Domain administrator' ;;
@@ -13541,9 +13547,11 @@ _admin_read_policy() {
 # _admin_has_adminperm <tool> <email> - check whether <u_fullmailboxpath>/adminperm.dat
 # exists for this account. Per the IceWarp manual, adminperm.dat can restrict
 # even a u_admin=1 server administrator.
-# rc 0 = present (restricted), 1 = absent (unrestricted), 2 = path unavailable.
+# rc 0 = present or symlink (restricted / conservative),
+# rc 1 = confirmed absent inside an existing, readable, searchable mailbox dir,
+# rc 2 = path unavailable, malformed, missing, or not safely inspectable (unknown).
 _admin_has_adminperm() {
-    local _tool="${1:-}" _email="${2:-}" _out="" _rc=0 _line="" _path=""
+    local _tool="${1:-}" _email="${2:-}" _out="" _rc=0 _line="" _path="" _perm="" _seen=0
     _out="$(iw_run_tool "${_tool}" get account "${_email}" u_fullmailboxpath 2>&1)" || _rc=$?
     (( _rc == 0 )) || return 2
     if printf '%s\n' "${_out}" | grep -qE '^Account .* not found|save problem|^Error|^Failed|Property [^ ]+ not found'; then
@@ -13553,14 +13561,27 @@ _admin_has_adminperm() {
         _line="${_line%$'\r'}"
         case "${_line}" in
             u_fullmailboxpath:*)
+                _seen=$(( _seen + 1 ))
                 _path="${_line#u_fullmailboxpath:}"
                 _path="${_path#"${_path%%[![:space:]]*}"}"
                 _path="${_path%"${_path##*[![:space:]]}"}"
                 ;;
         esac
     done <<< "${_out}"
+    (( _seen == 1 )) || return 2
+    # Must be a safe, absolute, non-empty path without parent-dir traversal.
+    [[ -n "${_path}" && "${_path}" == /* ]] || return 2
+    case "${_path}" in
+        *"/.."/*|*"/.."|".."/*|*$'\n'*|*$'\t'*) return 2 ;;
+    esac
+    _path="${_path%/}"
     [[ -n "${_path}" ]] || return 2
-    if [[ -e "${_path%/}/adminperm.dat" ]]; then
+    # Parent mailbox directory must exist and be readable/searchable; otherwise
+    # missing adminperm.dat does NOT prove the account is unrestricted.
+    [[ -d "${_path}" && -r "${_path}" && -x "${_path}" ]] || return 2
+    _perm="${_path}/adminperm.dat"
+    # Treat symlinks (including dangling symlinks) conservatively as restricted.
+    if [[ -e "${_perm}" || -L "${_perm}" ]]; then
         return 0
     fi
     return 1
@@ -13680,7 +13701,7 @@ prompt_secret() {
 _adm_action_status() {
     local _tool="" _rows="" _line="" _email="" _ua="" _da="" _wa="" _dis="" _role=""
     local _perm_rc=0 _rest="0" _perm_note=""
-    local _sys=0 _sys_rest=0 _dom=0 _web=0 _disa=0
+    local _sys=0 _sys_rest=0 _sys_unk=0 _dom=0 _web=0 _disa=0
     LOG_BUFFER=()
     add_output_line "[INFO] === IceWarp Administrator Account Status ==="
     if ! _tool="$(icewarp_tool)"; then
@@ -13703,38 +13724,40 @@ _adm_action_status() {
     while IFS='|' read -r _email _ua _da _wa _dis; do
         [[ -n "${_email}" ]] || continue
         _rest="0"
-        _perm_note="adminperm.dat=absent"
+        _perm_note="adminperm.dat=not-checked"
         if [[ "${_ua}" == "1" ]]; then
             _admin_has_adminperm "${_tool}" "${_email}"
             _perm_rc=$?
-            if (( _perm_rc == 0 )); then
-                _rest="1"
-                _perm_note="adminperm.dat=PRESENT"
-            elif (( _perm_rc == 2 )); then
-                _perm_note="adminperm.dat=unknown"
-            fi
+            case "${_perm_rc}" in
+                0) _rest="1"; _perm_note="adminperm.dat=PRESENT" ;;
+                1) _rest="0"; _perm_note="adminperm.dat=absent" ;;
+                *) _rest="2"; _perm_note="adminperm.dat=UNKNOWN" ;;
+            esac
         fi
         _role="$(_admin_kind_from_flags "${_ua}" "${_da}" "${_wa}" "${_rest}")"
         add_output_line "[INFO] ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, u_webadmin=${_wa}, u_accountdisabled=${_dis}, ${_perm_note})"
         case "${_role}" in
             server)            _sys=$(( _sys + 1 )) ;;
             server_restricted) _sys_rest=$(( _sys_rest + 1 )) ;;
+            server_unknown)    _sys_unk=$(( _sys_unk + 1 )) ;;
             domain)            _dom=$(( _dom + 1 )) ;;
             web)               _web=$(( _web + 1 )) ;;
         esac
         [[ "${_dis}" == "1" ]] && _disa=$(( _disa + 1 ))
     done <<< "${_rows}"
-    if (( _sys == 0 && _sys_rest == 0 )); then
+    if (( _sys == 0 && _sys_rest == 0 && _sys_unk == 0 )); then
         add_output_line "[INFO] No IceWarp system administrator account was found."
         add_output_line "[INFO] Domain administrators: ${_dom}; web administrators: ${_web}; disabled: ${_disa}."
         add_output_line "[INFO] No account was modified. Use option 3 to create a system administrator."
-    elif (( _sys == 1 && _sys_rest == 0 )); then
-        add_output_line "[OK] 1 IceWarp system administrator account found. No account was modified."
-    elif (( _sys + _sys_rest == 1 )); then
+    elif (( _sys == 1 && _sys_rest == 0 && _sys_unk == 0 )); then
+        add_output_line "[OK] 1 unrestricted IceWarp system administrator account found. No account was modified."
+    elif (( _sys + _sys_rest + _sys_unk == 1 && _sys_rest == 1 )); then
         add_output_line "[WARN] 1 system administrator found, but it is restricted by adminperm.dat. No account was modified."
+    elif (( _sys + _sys_rest + _sys_unk == 1 && _sys_unk == 1 )); then
+        add_output_line "[WARN] 1 system administrator found, but its permission state is UNKNOWN (adminperm.dat could not be verified). No account was modified."
     else
-        add_output_line "[WARN] $(( _sys + _sys_rest )) IceWarp system administrator accounts found (${_sys_rest} restricted by adminperm.dat)."
-        add_output_line "[INFO] No account was modified. Use option 2 to choose one account explicitly."
+        add_output_line "[WARN] $(( _sys + _sys_rest + _sys_unk )) IceWarp system administrator accounts found (${_sys} unrestricted, ${_sys_rest} restricted, ${_sys_unk} permission-state unknown)."
+        add_output_line "[INFO] No account was modified. Use option 2 to choose an eligible account explicitly."
     fi
     show_pane "Ready"
     return 0
@@ -13770,9 +13793,18 @@ _adm_action_change() {
         if [[ "${_ua}" == "1" ]]; then
             _admin_has_adminperm "${_tool}" "${_email}"
             _perm_rc=$?
-            (( _perm_rc == 0 )) && _rest="1"
+            case "${_perm_rc}" in
+                0) _rest="1" ;;
+                1) _rest="0" ;;
+                *) _rest="2" ;;
+            esac
         fi
         _role="$(_admin_kind_from_flags "${_ua}" "${_da}" "${_wa}" "${_rest}")"
+        if [[ "${_role}" == "server_unknown" ]]; then
+            _excluded=$(( _excluded + 1 ))
+            add_output_line "[FAIL] Excluded (permission state unknown; adminperm.dat could not be verified): ${_email}"
+            continue
+        fi
         if [[ "${_role}" != "server" && "${_role}" != "server_restricted" ]]; then
             _excluded=$(( _excluded + 1 ))
             add_output_line "[INFO] Excluded (not a system administrator): ${_email} - $(_admin_kind_label "${_role}")"

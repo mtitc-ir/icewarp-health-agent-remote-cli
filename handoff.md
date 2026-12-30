@@ -613,6 +613,43 @@ existed, so `systemctl disable --now` was not called. Exit code 0.
   modified, no IceWarp setting was changed, no service was restarted, no reboot
   and no deployment occurred.
 
+### Fail-closed permission detection fix (2026-12-30, after commit 46cedce)
+
+- **Defect:** `_adm_action_status` and `_adm_action_change` defaulted
+  `_rest="0"` and only changed it when `_admin_has_adminperm` returned 0,
+  silently treating rc 2 (unknown/uninspectable mailbox path) as unrestricted.
+  `_admin_has_adminperm` also did not verify that the parent mailbox
+  directory existed and was readable/searchable, or handle dangling symlinks.
+- **Correction:**
+  - `_admin_has_adminperm` now requires a single `u_fullmailboxpath` line,
+    an absolute path without `..` traversal or control chars, and an
+    existing readable/searchable directory (`-d && -r && -x`) before returning
+    1 (confirmed absent). Symlinks (including dangling symlinks, `-e || -L`)
+    are conservatively treated as restricted (rc 0). Anything else returns 2.
+  - `_admin_kind_from_flags` accepts `0` (unrestricted), `1` (restricted),
+    and `2`/`unknown` (`server_unknown`).
+  - `_adm_action_status` preserves all three states explicitly, never labels
+    an unknown permission state as unrestricted, and warns in the summary when
+    any system administrator has an unknown permission state.
+  - `_adm_action_change` fails closed for `server_unknown` (excluded with
+    explicit message, unselectable even by email, zero batch writes). Confirmed
+    restricted and confirmed unrestricted accounts retain their documented
+    behavior.
+- **Regression tests (`tests/legacy/admin_account_test.sh`):**
+  - Added integration coverage for all 8 required scenarios (absent confirmed
+    unrestricted, present restricted, path unavailable unknown, mailbox dir
+    absent unknown, status never calls unknown unrestricted, password-change
+    refuses unknown with 0 writes, confirmed unrestricted eligible, confirmed
+    restricted eligible) plus relative/traversal path and dangling-symlink
+    checks.
+  - Dedicated suite: **170 passed, 0 failed, 1 skipped** (dangling POSIX
+    symlink unsupported on Windows Git Bash).
+  - Full suite (`./tests/run.sh`): **SUITES: 26 passed, 1 failed**
+    (`legacy/bundle_extract_test.sh`, rc=6, pre-existing missing `enc.zip`);
+    **TESTS: 969 passed, 6 failed, 9 skipped** (7 `flock`, 1 read-only mount,
+    1 dangling symlink).
+- **Live changes:** none. Read-only only; no deployment performed.
+
 ### Upload note
 
 - Only `bootstrap.sh` changed at runtime; `linux-agent.tar.gz` does not

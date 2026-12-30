@@ -146,6 +146,8 @@ if [[ "$cmd" == "get" ]]; then
                     u_fullmailboxpath)
                         if [[ -f "$case_dir/path_fail" ]]; then
                             printf 'Property u_fullmailboxpath not found\n'
+                        elif [[ -f "$case_dir/path_override" ]]; then
+                            printf 'u_fullmailboxpath: %s\n' "$(cat "$case_dir/path_override")"
                         else
                             printf 'u_fullmailboxpath: %s/mail/%s/\n' "$case_dir" "$e"
                         fi
@@ -229,6 +231,12 @@ new_case() {
     return 0
 }
 
+add_acct() {
+    local _e="$1" _ua="$2" _da="$3" _wa="$4" _dis="$5"
+    printf '%s|%s|%s|%s|%s\n' "$_e" "$_ua" "$_da" "$_wa" "$_dis" >> "$CASE/accounts.txt"
+    mkdir -p "$CASE/mail/$_e"
+}
+
 out_has() {
     local _l=""
     for _l in "${LOG_BUFFER[@]}"; do
@@ -262,6 +270,8 @@ assert_eq "activate dispatches through the mouse-safe wrapper" \
 assert_eq "u_admin=1 u_domainadmin=0 is a server administrator" "$(_admin_kind_from_flags 1 0)" "server"
 assert_eq "u_admin=1 unrestricted is server" "$(_admin_kind_from_flags 1 0 0 0)" "server"
 assert_eq "u_admin=1 with adminperm.dat is server_restricted" "$(_admin_kind_from_flags 1 0 0 1)" "server_restricted"
+assert_eq "u_admin=1 with unknown adminperm.dat (2) is server_unknown" "$(_admin_kind_from_flags 1 0 0 2)" "server_unknown"
+assert_eq "u_admin=1 with unknown adminperm.dat (unknown) is server_unknown" "$(_admin_kind_from_flags 1 0 0 unknown)" "server_unknown"
 assert_eq "u_admin=1 with u_webadmin=1 is server_web" "$(_admin_kind_from_flags 1 0 1 0)" "server_web"
 assert_eq "u_admin=0 u_domainadmin=1 is a domain administrator" "$(_admin_kind_from_flags 0 1)" "domain"
 assert_eq "u_admin=0 u_domainadmin=0 u_webadmin=1 is a web administrator" "$(_admin_kind_from_flags 0 0 1 0)" "web"
@@ -278,12 +288,35 @@ assert_eq "empty email is refused" "$(_admin_account_valid '' 2>/dev/null && ech
 # ---- 2. adminperm.dat check ------------------------------------------------
 new_case
 printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+# Mailbox directory absent -> MUST return 2 (unknown), never 1 (unrestricted)
 _admin_has_adminperm "$ROOT/tool.sh" "admin@designhost.ir"; _rc=$?
-assert_eq "adminperm.dat absent returns 1" "$_rc" "1"
+assert_eq "adminperm.dat with absent mailbox dir returns 2 (unknown)" "$_rc" "2"
+# Mailbox directory exists and no adminperm.dat -> confirmed unrestricted (1)
 mkdir -p "$CASE/mail/admin@designhost.ir"
+_admin_has_adminperm "$ROOT/tool.sh" "admin@designhost.ir"; _rc=$?
+assert_eq "adminperm.dat confirmed absent in existing dir returns 1" "$_rc" "1"
+# Dangling symlink at adminperm.dat -> conservative restricted (0)
+if ln -s /no/such/target "$CASE/mail/admin@designhost.ir/adminperm.dat" 2>/dev/null && [[ -L "$CASE/mail/admin@designhost.ir/adminperm.dat" ]]; then
+    _admin_has_adminperm "$ROOT/tool.sh" "admin@designhost.ir"; _rc=$?
+    assert_eq "adminperm.dat dangling symlink returns 0 (conservative)" "$_rc" "0"
+    rm -f "$CASE/mail/admin@designhost.ir/adminperm.dat"
+else
+    skip_test "adminperm.dat dangling symlink returns 0 (conservative)"         "this filesystem cannot create dangling POSIX symlinks (Windows/Git bash)"
+fi
+# Regular adminperm.dat file -> restricted (0)
 : > "$CASE/mail/admin@designhost.ir/adminperm.dat"
 _admin_has_adminperm "$ROOT/tool.sh" "admin@designhost.ir"; _rc=$?
 assert_eq "adminperm.dat present returns 0" "$_rc" "0"
+# Relative path -> unknown (2)
+printf 'relative/mail/admin' > "$CASE/path_override"
+_admin_has_adminperm "$ROOT/tool.sh" "admin@designhost.ir"; _rc=$?
+assert_eq "adminperm.dat relative mailbox path returns 2" "$_rc" "2"
+# Path traversal -> unknown (2)
+printf '%s/mail/../mail/admin@designhost.ir' "$CASE" > "$CASE/path_override"
+_admin_has_adminperm "$ROOT/tool.sh" "admin@designhost.ir"; _rc=$?
+assert_eq "adminperm.dat traversal mailbox path returns 2" "$_rc" "2"
+rm -f "$CASE/path_override"
+# Missing property -> unknown (2)
 touch "$CASE/path_fail"
 _admin_has_adminperm "$ROOT/tool.sh" "admin@designhost.ir"; _rc=$?
 assert_eq "adminperm.dat unreadable path returns 2" "$_rc" "2"
@@ -317,7 +350,7 @@ assert_eq "empty password is always refused" \
 
 # ---- 4. root requirement and status ------------------------------------------
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 _admin_is_root() { return 1; }
 KEY_ANSWER="1"
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
@@ -326,7 +359,7 @@ assert_true "non-root: explained" "$(out_has 'root' && echo y)"
 assert_eq "non-root: tool.sh never called" "$(line_count "$CASE/tool_argv")" "0"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="1"
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "status with one admin: completes" "$_rc" "0"
@@ -336,7 +369,7 @@ assert_true "status with one admin: reports adminperm.dat=absent" "$(out_has 'ad
 assert_eq "status: no batch writes" "$(line_count "$CASE/tool_stdin")" "0"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 mkdir -p "$CASE/mail/admin@designhost.ir"
 : > "$CASE/mail/admin@designhost.ir/adminperm.dat"
 KEY_ANSWER="1"
@@ -345,7 +378,7 @@ assert_eq "status with restricted admin: completes" "$_rc" "0"
 assert_true "status with restricted admin: warns about adminperm.dat" "$(out_has 'restricted by adminperm.dat' && echo y)"
 
 new_case
-printf 'admin1@designhost.ir|1|0|0|0\nadmin2@designhost.ir|1|0|0|0\ndom@designhost.ir|0|1|0|0\nweb@designhost.ir|0|0|1|0\n' > "$CASE/accounts.txt"
+add_acct 'admin1@designhost.ir' 1 0 0 0; add_acct 'admin2@designhost.ir' 1 0 0 0; add_acct 'dom@designhost.ir' 0 1 0 0; add_acct 'web@designhost.ir' 0 0 1 0
 KEY_ANSWER="1"
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "status with multiple admins: completes" "$_rc" "0"
@@ -371,7 +404,7 @@ assert_true "status with unreadable database: reports the failure" "$(out_has 'F
 
 # ---- 5. change password: honest verification and domain/web exclusion --------
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "change (single admin): completes" "$_rc" "0"
@@ -403,14 +436,14 @@ assert_true "change (web admin only): explicitly excluded" "$(out_has 'Excluded 
 assert_eq "change (web admin only): zero batch writes" "$(line_count "$CASE/tool_stdin")" "0"
 
 new_case
-printf 'admin1@designhost.ir|1|0|0|0\nadmin2@designhost.ir|1|0|0|0\ndom@designhost.ir|0|1|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin1@designhost.ir' 1 0 0 0; add_acct 'admin2@designhost.ir' 1 0 0 0; add_acct 'dom@designhost.ir' 0 1 0 0
 KEY_ANSWER="2"; INPUT_ANSWER="dom@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "change (multiple): domain admin cannot be selected by email" "$_rc" "2"
 assert_eq "change (multiple): zero batch writes" "$(line_count "$CASE/tool_stdin")" "0"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="2"; CONFIRM_RC=1; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "declined confirmation: returns cancelled" "$_rc" "2"
@@ -418,7 +451,7 @@ assert_eq "declined confirmation: no write" "$(line_count "$CASE/tool_stdin")" "
 assert_true "declined confirmation: says nothing was changed" "$(out_has 'nothing was changed' && echo y)"
 
 new_case
-printf 'admin1@designhost.ir|1|0|0|0\nadmin2@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin1@designhost.ir' 1 0 0 0; add_acct 'admin2@designhost.ir' 1 0 0 0
 KEY_ANSWER="2"; INPUT_ANSWER="admin2@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "change (multiple admins): completes after selection" "$_rc" "0"
@@ -428,15 +461,83 @@ assert_eq "change (multiple admins): flags preserved" "$(cat "$CASE/accounts.txt
 admin2@designhost.ir|1|0|0|0"
 
 new_case
-printf 'admin1@designhost.ir|1|0|0|0\nadmin2@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin1@designhost.ir' 1 0 0 0; add_acct 'admin2@designhost.ir' 1 0 0 0
 KEY_ANSWER="2"; INPUT_ANSWER="99"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "change (multiple admins): invalid selection is cancelled" "$_rc" "2"
 assert_eq "change (multiple admins): invalid selection writes nothing" "$(line_count "$CASE/tool_stdin")" "0"
 
-# ---- 6. change password: validation and failures -----------------------------
+# ---- 5b. fail-closed permission state (unknown vs restricted vs unrestricted) -
+# Case A: mailbox path unavailable -> status reports UNKNOWN, never unrestricted
+new_case
+add_acct 'admin@designhost.ir' 1 0 0 0
+touch "$CASE/path_fail"
+KEY_ANSWER="1"
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "status (path unavailable): completes" "$_rc" "0"
+assert_true "status (path unavailable): reports permission state UNKNOWN" "$(out_has 'adminperm.dat=UNKNOWN' && out_has 'permission state unknown' && echo y)"
+assert_true "status (path unavailable): NEVER labels unrestricted" "$(! out_has 'unrestricted' && echo y)"
+assert_true "status (path unavailable): warns summary unknown" "$(out_has 'permission state is UNKNOWN' && echo y)"
+
+# Case B: mailbox directory absent -> status reports UNKNOWN, never unrestricted
 new_case
 printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+KEY_ANSWER="1"
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "status (mailbox dir absent): completes" "$_rc" "0"
+assert_true "status (mailbox dir absent): reports UNKNOWN" "$(out_has 'adminperm.dat=UNKNOWN' && out_has 'permission state unknown' && echo y)"
+assert_true "status (mailbox dir absent): NEVER labels unrestricted" "$(! out_has 'unrestricted' && echo y)"
+
+# Case C: password-change refuses sole admin when mailbox path unavailable (0 writes)
+new_case
+add_acct 'admin@designhost.ir' 1 0 0 0
+touch "$CASE/path_fail"
+KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "change (path unavailable): fails closed" "$_rc" "1"
+assert_true "change (path unavailable): explains exclusion" "$(out_has 'permission state unknown' && echo y)"
+assert_eq "change (path unavailable): zero batch writes" "$(line_count "$CASE/tool_stdin")" "0"
+
+# Case D: password-change refuses sole admin when mailbox dir absent (0 writes)
+new_case
+printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "change (mailbox dir absent): fails closed" "$_rc" "1"
+assert_true "change (mailbox dir absent): explains exclusion" "$(out_has 'permission state unknown' && echo y)"
+assert_eq "change (mailbox dir absent): zero batch writes" "$(line_count "$CASE/tool_stdin")" "0"
+
+# Case E: unknown admin alongside confirmed unrestricted cannot be selected by email
+new_case
+add_acct 'okadmin@designhost.ir' 1 0 0 0
+printf 'unkadmin@designhost.ir|1|0|0|0\n' >> "$CASE/accounts.txt"
+KEY_ANSWER="2"; INPUT_ANSWER="unkadmin@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+# Only okadmin is eligible (single eligible account), so verify unkadmin is NEVER written and was excluded!
+assert_true "change (mixed): unknown admin is excluded" "$(out_has 'Excluded (permission state unknown' && out_has 'unkadmin@designhost.ir' && echo y)"
+assert_true "change (mixed): unknown admin never written" "$(! stdin_has 'unkadmin@designhost.ir' && echo y)"
+
+# Case F: confirmed restricted admin retains documented eligible behavior
+new_case
+add_acct 'radmin@designhost.ir' 1 0 0 0
+: > "$CASE/mail/radmin@designhost.ir/adminperm.dat"
+KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "change (confirmed restricted): eligible and succeeds" "$_rc" "0"
+assert_true "change (confirmed restricted): labelled restricted" "$(out_has 'restricted by adminperm.dat' && echo y)"
+assert_true "change (confirmed restricted): confirmation names restricted role" "$([[ "$CONFIRM_PROMPT" == *"restricted by adminperm.dat"* ]] && echo y)"
+
+# Case G: confirmed unrestricted admin remains eligible (status + change)
+new_case
+add_acct 'admin@designhost.ir' 1 0 0 0
+KEY_ANSWER="1"
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "status (confirmed unrestricted): completes" "$_rc" "0"
+assert_true "status (confirmed unrestricted): reports unrestricted" "$(out_has '1 unrestricted IceWarp system administrator' && echo y)"
+
+# ---- 6. change password: validation and failures -----------------------------
+new_case
+add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('short1A' 'short1A')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "weak password: returns validation failure" "$_rc" "2"
@@ -444,7 +545,7 @@ assert_eq "weak password: tool.sh batch never called" "$(line_count "$CASE/tool_
 assert_true "weak password: policy reason shown" "$(out_has 'password policy' && echo y)"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Different-Pass-99')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "mismatch: returns cancelled" "$_rc" "2"
@@ -452,7 +553,7 @@ assert_eq "mismatch: tool.sh batch never called" "$(line_count "$CASE/tool_stdin
 assert_true "mismatch: explained" "$(out_has 'do not match' && echo y)"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong"Pass-2026' 'Strong"Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "unsafe character: refused before the write" "$_rc" "2"
@@ -460,7 +561,7 @@ assert_eq "unsafe character: tool.sh batch never called" "$(line_count "$CASE/to
 assert_true "unsafe character: explained" "$(out_has 'cannot be passed safely' && echo y)"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 touch "$CASE/policy_fail"
 KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
@@ -469,7 +570,7 @@ assert_eq "unreadable policy: tool.sh batch never called" "$(line_count "$CASE/t
 assert_true "unreadable policy: explained" "$(out_has 'policy' && echo y)"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 touch "$CASE/write_fail"
 KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
@@ -478,7 +579,7 @@ assert_true "set command failure: reported" "$(out_has 'FAIL' && echo y)"
 assert_true "set command failure: says nothing was changed" "$(out_has 'not changed' && echo y)"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 touch "$CASE/verify_fail_write"
 KEY_ANSWER="2"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
@@ -500,7 +601,7 @@ assert_true "create: password never appears in argv" "$([[ "$(cat "$CASE/tool_ar
 assert_true "create: password never appears in pane output" "$([[ "$(out_all)" != *'Strong-Pass-2026'* ]] && echo y)"
 
 new_case
-printf 'admin@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="3"; INPUT_ANSWER="another@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "create refused when a system admin exists" "$_rc" "1"
@@ -508,7 +609,7 @@ assert_true "create refused: says an admin already exists" "$(out_has 'already e
 assert_eq "create refused: no batch write" "$(line_count "$CASE/tool_stdin")" "0"
 
 new_case
-printf 'admin1@designhost.ir|1|0|0|0\nadmin2@designhost.ir|1|0|0|0\n' > "$CASE/accounts.txt"
+add_acct 'admin1@designhost.ir' 1 0 0 0; add_acct 'admin2@designhost.ir' 1 0 0 0
 KEY_ANSWER="3"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
 assert_eq "create refused when multiple admins exist" "$_rc" "1"

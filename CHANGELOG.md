@@ -5,6 +5,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fail-closed administrator permission detection (menu item 18).**
+  Previously, `_adm_action_status` and `_adm_action_change` defaulted
+  `_rest="0"` and only changed it when `_admin_has_adminperm` returned 0,
+  which silently treated rc 2 (unknown/uninspectable mailbox path) as
+  unrestricted. `_admin_has_adminperm` now validates that `u_fullmailboxpath`
+  is a single, absolute, traversal-free path to an existing readable/searchable
+  directory before returning 1 (confirmed absent), and treats symlinks
+  (including dangling symlinks) conservatively as restricted (rc 0).
+  `_admin_kind_from_flags` adds the distinct `server_unknown` state,
+  `_adm_action_status` reports unknown explicitly without calling it
+  unrestricted, and `_adm_action_change` fails closed by excluding
+  `server_unknown` accounts with zero batch writes. Confirmed restricted and
+  confirmed unrestricted administrators retain their documented behavior.
+  Expanded `tests/legacy/admin_account_test.sh` to 170 passed, 0 failed,
+  1 skipped (dangling symlink creation unsupported on Windows Git Bash).
+
 ### Added
 
 - **Focused review fixes for menu item 18 (Manage IceWarp Administrator Account).**
