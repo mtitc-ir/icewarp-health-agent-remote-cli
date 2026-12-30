@@ -650,6 +650,41 @@ existed, so `systemctl disable --now` was not called. Exit code 0.
     1 dangling symlink).
 - **Live changes:** none. Read-only only; no deployment performed.
 
+### Multiple system administrators supported (2026-12-30, after commit 21dd948)
+
+- **Change:** removed the artificial single-system-administrator refusal from
+  `_adm_action_create` (menu item 18, option 3). Creating an additional
+  system administrator is now allowed when zero, one, or multiple system
+  administrators already exist (including when an existing system administrator
+  is restricted by `adminperm.dat`).
+- **Behavior:**
+  - Lists all existing administrators and their current permission
+    classifications (including `adminperm.dat` state).
+  - Warns clearly when one or more system administrators already exist that
+    multiple system administrators will exist after creation and that existing
+    administrators will not be modified.
+  - Requires explicit operator confirmation before proceeding.
+  - Preserves strict duplicate-email protection, existing-account preservation,
+    hidden stdin-only password delivery, live password-policy validation,
+    secret redaction, honest password-verification reporting, and strict
+    post-creation verification (`u_admin=1`, `u_domainadmin=0`,
+    `u_webadmin=0`, `u_accountdisabled=0`, `adminperm.dat` confirmed
+    absent).
+  - Updated submenu option 3 label to `3) Create a system administrator`.
+- **Tests (Windows Git Bash):**
+  - `bash -n bootstrap.sh` → pass
+  - `bash -n tests/legacy/admin_account_test.sh` → pass
+  - `git diff --check` → pass
+  - Dedicated suite (`./tests/legacy/admin_account_test.sh`): **187 passed,
+    0 failed, 1 skipped** (dangling POSIX symlink unsupported on Windows Git
+    Bash).
+  - Full suite (`./tests/run.sh`): **SUITES: 26 passed, 1 failed**
+    (`legacy/bundle_extract_test.sh`, rc=6, pre-existing missing `enc.zip`);
+    **TESTS: 986 passed, 6 failed, 9 skipped** (7 `flock`, 1 read-only mount,
+    1 dangling symlink).
+- **Live changes:** none. No live account or administrator password was
+  modified, and no deployment occurred.
+
 ### Upload note
 
 - Only `bootstrap.sh` changed at runtime; `linux-agent.tar.gz` does not

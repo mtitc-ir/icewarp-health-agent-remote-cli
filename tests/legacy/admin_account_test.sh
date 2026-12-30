@@ -600,21 +600,61 @@ assert_true "create: success verifies flags and no adminperm.dat" "$(out_has 'cr
 assert_true "create: password never appears in argv" "$([[ "$(cat "$CASE/tool_argv")" != *'Strong-Pass-2026'* ]] && echo y)"
 assert_true "create: password never appears in pane output" "$([[ "$(out_all)" != *'Strong-Pass-2026'* ]] && echo y)"
 
+# 2. One unrestricted system admin already exists -> additional admin allowed
 new_case
 add_acct 'admin@designhost.ir' 1 0 0 0
 KEY_ANSWER="3"; INPUT_ANSWER="another@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
-assert_eq "create refused when a system admin exists" "$_rc" "1"
-assert_true "create refused: says an admin already exists" "$(out_has 'already exists' && echo y)"
-assert_eq "create refused: no batch write" "$(line_count "$CASE/tool_stdin")" "0"
+assert_eq "create (1 existing admin): succeeds" "$_rc" "0"
+assert_true "create (1 existing admin): displays existing admin and role" "$(out_has 'Existing: admin@designhost.ir' && out_has 'System administrator (unrestricted)' && echo y)"
+assert_true "create (1 existing admin): explains multiple admins will exist" "$(out_has 'Multiple system administrators will exist' && echo y)"
+assert_eq "create (1 existing admin): asks explicit confirmation" "$CONFIRM_CALLS" "1"
+assert_true "create (1 existing admin): confirmation warns multiple admins" "$([[ "$CONFIRM_PROMPT" == *"multiple system admins"* ]] && echo y)"
+assert_true "create (1 existing admin): new account has exact flags" "$(grep -qF 'another@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && echo y)"
+assert_true "create (1 existing admin): existing admin flags untouched" "$(grep -qF 'admin@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && echo y)"
+assert_true "create (1 existing admin): password never in argv" "$([[ "$(cat "$CASE/tool_argv")" != *'Strong-Pass-2026'* ]] && echo y)"
+assert_true "create (1 existing admin): password never in output" "$([[ "$(out_all)" != *'Strong-Pass-2026'* ]] && echo y)"
 
+# 3. Multiple system admins already exist -> additional admin allowed
 new_case
 add_acct 'admin1@designhost.ir' 1 0 0 0; add_acct 'admin2@designhost.ir' 1 0 0 0
-KEY_ANSWER="3"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+KEY_ANSWER="3"; INPUT_ANSWER="admin3@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
 action_manage_admin_account >/dev/null 2>&1; _rc=$?
-assert_eq "create refused when multiple admins exist" "$_rc" "1"
-assert_true "create refused (multiple): no auto-creation" "$(out_has 'already exists' && echo y)"
-assert_eq "create refused (multiple): no batch write" "$(line_count "$CASE/tool_stdin")" "0"
+assert_eq "create (multiple existing admins): succeeds" "$_rc" "0"
+assert_true "create (multiple existing admins): lists both existing admins" "$(out_has 'Existing: admin1@designhost.ir' && out_has 'Existing: admin2@designhost.ir' && echo y)"
+assert_true "create (multiple existing admins): warns 3 total after creation" "$(out_has '3 system administrators will exist' && echo y)"
+assert_true "create (multiple existing admins): new account verified unrestricted" "$(grep -qF 'admin3@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && out_has 'no adminperm.dat' && echo y)"
+assert_true "create (multiple existing admins): existing admins untouched" "$(grep -qF 'admin1@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && grep -qF 'admin2@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && echo y)"
+
+# 4. Existing system admin restricted by adminperm.dat -> new unrestricted allowed
+new_case
+add_acct 'radmin@designhost.ir' 1 0 0 0
+: > "$CASE/mail/radmin@designhost.ir/adminperm.dat"
+KEY_ANSWER="3"; INPUT_ANSWER="fulladmin@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "create (existing restricted admin): succeeds" "$_rc" "0"
+assert_true "create (existing restricted admin): displays restricted classification" "$(out_has 'Existing: radmin@designhost.ir' && out_has 'restricted by adminperm.dat' && echo y)"
+assert_true "create (existing restricted admin): new account verified unrestricted" "$(grep -qF 'fulladmin@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && out_has 'no adminperm.dat' && echo y)"
+assert_true "create (existing restricted admin): restricted admin untouched" "$(grep -qF 'radmin@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && [[ -f "$CASE/mail/radmin@designhost.ir/adminperm.dat" ]] && echo y)"
+
+# 5. Declined confirmation when existing admin exists -> cancelled, 0 writes
+new_case
+add_acct 'admin@designhost.ir' 1 0 0 0
+KEY_ANSWER="3"; INPUT_ANSWER="declined@designhost.ir"; CONFIRM_RC=1; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "create (1 existing admin, declined): returns cancelled" "$_rc" "2"
+assert_eq "create (1 existing admin, declined): zero batch writes" "$(line_count "$CASE/tool_stdin")" "0"
+assert_true "create (1 existing admin, declined): existing admin untouched" "$(grep -qF 'admin@designhost.ir|1|0|0|0' "$CASE/accounts.txt" && echo y)"
+
+# 6. Unknown new-account permission state (path unavailable) -> verification fails
+new_case
+printf 'user@designhost.ir|0|0|0|0
+' > "$CASE/accounts.txt"
+touch "$CASE/path_fail"
+KEY_ANSWER="3"; INPUT_ANSWER="unknew@designhost.ir"; CONFIRM_RC=0; PW_QUEUE=('Strong-Pass-2026' 'Strong-Pass-2026')
+action_manage_admin_account >/dev/null 2>&1; _rc=$?
+assert_eq "create (unknown new-account permission state): verification fails" "$_rc" "1"
+assert_true "create (unknown new-account permission state): explains failure" "$(out_has 'Verification failed' && out_has 'adminperm.dat check rc=2' && echo y)"
 
 new_case
 printf 'taken@designhost.ir|0|0|0|0\n' > "$CASE/accounts.txt"

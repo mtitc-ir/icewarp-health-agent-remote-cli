@@ -5,6 +5,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Allow multiple IceWarp system administrators (menu item 18, option 3).**
+  Removed the artificial single-system-administrator restriction from
+  `_adm_action_create`. Creating an additional system administrator is now
+  allowed when zero, one, or multiple system administrators already exist
+  (including when an existing system administrator is restricted by
+  `adminperm.dat`). Existing administrators and their permission
+  classifications are displayed first, the operator is warned that multiple
+  system administrators will exist after creation, and explicit confirmation is
+  required. Strict duplicate-email protection, existing-account preservation,
+  hidden stdin-only password delivery, live policy validation, and strict
+  post-creation verification (`u_admin=1`, `u_domainadmin=0`,
+  `u_webadmin=0`, `u_accountdisabled=0`, `adminperm.dat` confirmed absent)
+  are preserved. Updated submenu label to `3) Create a system administrator`
+  and expanded `tests/legacy/admin_account_test.sh` to **187 passed, 0 failed,
+  1 skipped**.
+
 ### Fixed
 
 - **Fail-closed administrator permission detection (menu item 18).**

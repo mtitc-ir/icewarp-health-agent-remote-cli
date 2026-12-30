@@ -13928,7 +13928,7 @@ _adm_action_create() {
     local _sel="" _existing="" _erc=0 _local="" _pre="" _after="" _grc=0 _perm_rc=0 _policy="" _rc=0
     local _enable="" _min="" _digits="" _nonal="" _useralias="" _alpha="" _upper=""
     local _pw="" _pw2="" _cmd="" _safe_out="" _one=""
-    local _has_sys=0
+    local _sys_count=0 _any_admin=0 _role="" _rest="0" _perm_note=""
     LOG_BUFFER=()
     add_output_line "[INFO] === Create a System Administrator ==="
     if ! _tool="$(icewarp_tool)"; then
@@ -13943,18 +13943,29 @@ _adm_action_create() {
     fi
     while IFS='|' read -r _email _ua _da _wa _dis; do
         [[ -n "${_email}" ]] || continue
+        _any_admin=$(( _any_admin + 1 ))
+        _rest="0"
+        _perm_note="adminperm.dat=not-checked"
         if [[ "${_ua}" == "1" ]]; then
-            _has_sys=1
-            _names+="${_names:+, }${_email}"
+            _sys_count=$(( _sys_count + 1 ))
+            _admin_has_adminperm "${_tool}" "${_email}"
+            _perm_rc=$?
+            case "${_perm_rc}" in
+                0) _rest="1"; _perm_note="adminperm.dat=PRESENT" ;;
+                1) _rest="0"; _perm_note="adminperm.dat=absent" ;;
+                *) _rest="2"; _perm_note="adminperm.dat=UNKNOWN" ;;
+            esac
         fi
+        _role="$(_admin_kind_from_flags "${_ua}" "${_da}" "${_wa}" "${_rest}")"
+        add_output_line "[INFO] Existing: ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, u_webadmin=${_wa}, disabled=${_dis}, ${_perm_note})"
     done <<< "${_rows}"
-    if (( _has_sys == 1 )); then
-        add_output_line "[FAIL] A system administrator already exists (${_names}). Refusing to create another account."
-        add_output_line "[INFO] No account was created or modified. Use option 2 to select an existing administrator."
-        show_pane "Refused"
-        return 1
+    if (( _sys_count == 0 && _any_admin == 0 )); then
+        add_output_line "[INFO] No IceWarp system administrator account currently exists."
+    elif (( _sys_count == 0 )); then
+        add_output_line "[INFO] No IceWarp system administrator account currently exists (other admin roles listed above)."
+    else
+        add_output_line "[WARN] ${_sys_count} system administrator account(s) already exist. Multiple system administrators will exist after creation."
     fi
-    add_output_line "[INFO] No IceWarp system administrator account currently exists."
     add_output_line ""
     add_output_line "System administrator email address (must belong to an existing IceWarp domain):"
     show_pane "Enter email"
@@ -13982,9 +13993,18 @@ _adm_action_create() {
     fi
     _local="${_email%%@*}"
     add_output_line ""
-    add_output_line "[INFO] This will create ${_email} as a system administrator (u_admin=1)."
+    add_output_line "[INFO] This will create ${_email} with full system-administrator privileges (u_admin=1, u_domainadmin=0, u_webadmin=0, no adminperm.dat)."
+    if (( _sys_count > 0 )); then
+        add_output_line "[WARN] Existing administrator accounts will NOT be modified. After creation, $(( _sys_count + 1 )) system administrators will exist."
+    fi
     show_pane "Confirm"
-    if ! tui_confirm "Create system administrator ${_email} with full administrator rights?"; then
+    if (( _sys_count > 0 )); then
+        if ! tui_confirm "Create additional system administrator ${_email} (multiple system admins will exist)?"; then
+            add_output_line "[INFO] Cancelled - no account was created."
+            show_pane "Cancelled"
+            return 2
+        fi
+    elif ! tui_confirm "Create system administrator ${_email} with full administrator rights?"; then
         add_output_line "[INFO] Cancelled - no account was created."
         show_pane "Cancelled"
         return 2
@@ -14070,8 +14090,9 @@ _adm_action_create() {
 }
 
 # action_manage_admin_account - menu item 18. One-shot submenu:
-#   1) status  2) change/reset existing admin password  3) create only if no
-#   system administrator exists  4) return to the main menu.
+#   1) status  2) change/reset existing system admin password
+#   3) create a system administrator (additional admins allowed with confirmation)
+#   4) return to the main menu.
 # rc 0 = completed/cancelled/returned, 1 = failed/refused, 2 = cancelled or
 # validation failure. Never deletes, disables or demotes any account.
 action_manage_admin_account() {
@@ -14089,7 +14110,7 @@ action_manage_admin_account() {
     add_output_line "[INFO] === Manage IceWarp Administrator Account ==="
     add_output_line "1) Check administrator account status"
     add_output_line "2) Change / reset an existing administrator password"
-    add_output_line "3) Create a system administrator if none exists"
+    add_output_line "3) Create a system administrator"
     add_output_line "4) Return to the main menu"
     add_output_line "Select [1-4]:"
     show_pane "Select 1-4"
