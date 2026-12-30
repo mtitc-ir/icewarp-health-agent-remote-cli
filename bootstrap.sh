@@ -265,6 +265,7 @@ MENU_LABELS=(
     "Configure CSF"
     "RPC Access"
     "Disable Anti-Spam Live / Cyren"
+    "Manage IceWarp Administrator Account"
     "Resource Overview"
     "Quit"
 )
@@ -286,6 +287,7 @@ MENU_ACTIONS=(
     "csf_config"
     "rpc_config"
     "antispam_cyren"
+    "admin_account"
     "resources"
     "quit"
 )
@@ -13336,6 +13338,661 @@ action_disable_antispam_live() {
 }
 
 # ------------------------------------------------------------
+# IceWarp administrator account management (menu item 18)
+#
+# Account model (verified on IceWarp 14.3.0.16, Rocky 9.9, and in the
+# installed manual / API help):
+#   u_admin=1        Administrator permissions  -> system administrator
+#   u_domainadmin=1  Domain administrator permissions
+#   a_admintype      is exposed by the API help, but returns empty on this
+#                    build for every account; it is never used as a decision.
+# The live primary-domain account admin@designhost.ir has u_admin=1,
+# u_domainadmin=0, u_domainadmin_rights=... and is d_adminemail of its domain,
+# so u_admin=1 is the system-administrator flag here.
+#
+# Supported write mechanism (manual, "IceWarp Server Databases"):
+#   tool create account <email> u_name <name> u_password <pw> u_admin 1
+#   tool set    account <email> u_password <pw>
+#   tool file batch  (commands read from stdin)
+# Passwords are sent ONLY through the batch stdin pipe. They are never put on
+# argv, in the environment, in a file, in the pane, in the debug trace or in
+# the log. Double quotes, backslashes and control characters are refused
+# because the batch command language has no verified escaping for them.
+# Only u_password (or, for creation, u_admin=1) is written; no other admin's
+# flags or account are touched, and no account is deleted or disabled.
+# ------------------------------------------------------------
+
+_admin_is_root() {
+    local _uid="${EUID:-}"
+    if [[ -z "${_uid}" ]]; then
+        _uid="$(id -u 2>/dev/null || true)"
+    fi
+    [[ "${_uid}" == "0" ]]
+}
+
+_admin_kind_from_flags() {
+    local _k="${1:-0}|${2:-0}"
+    case "${_k}" in
+        "1|0") printf 'server' ;;
+        "0|1") printf 'domain' ;;
+        "1|1") printf 'both' ;;
+        "0|0") printf 'user' ;;
+        *)     printf 'unknown' ;;
+    esac
+}
+
+_admin_kind_label() {
+    case "${1:-unknown}" in
+        server) printf 'System administrator' ;;
+        domain) printf 'Domain administrator' ;;
+        both)   printf 'System and domain administrator' ;;
+        user)   printf 'Plain user' ;;
+        *)      printf 'Unknown administrator type' ;;
+    esac
+}
+
+_admin_account_valid() {
+    local _e="${1:-}" _local="" _domain=""
+    [[ -n "${_e}" && ${#_e} -le 254 ]] || return 1
+    [[ "${_e}" == *" "* || "${_e}" == *$'\t'* || "${_e}" == *$'\n'* ]] && return 1
+    [[ "${_e}" == *@*@* ]] && return 1
+    [[ "${_e}" =~ ^([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)$ ]] || return 1
+    _local="${_e%%@*}"
+    _domain="${_e#*@}"
+    [[ -n "${_local}" && -n "${_domain}" ]] || return 1
+    [[ "${_local}" != .* && "${_local}" != *. ]] || return 1
+    [[ "${_domain}" == *.* ]] || return 1
+    [[ "${_domain}" =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || return 1
+    return 0
+}
+
+# _admin_password_safe <password> - only characters the batch language can
+# carry without an escaping rule we have verified. Refuse, don't guess.
+_admin_password_safe() {
+    local _pw="${1:-}" _i=0 _ch=""
+    [[ -n "${_pw}" ]] || return 1
+    if printf '%s' "${_pw}" | grep -qF '"'; then return 1; fi
+    if printf '%s' "${_pw}" | grep -qF '\'; then return 1; fi
+    for (( _i = 0; _i < ${#_pw}; _i++ )); do
+        _ch="${_pw:_i:1}"
+        [[ "${_ch}" == [[:print:]] ]] || return 1
+    done
+    return 0
+}
+
+# _admin_password_validate <password> <email> <enable|min|digits|nonalphanum|useralias|alpha|upper>
+# Pure policy check; sets ADMIN_PW_REASON (never the password). Returns 0/1.
+_admin_password_validate() {
+    local _pw="${1:-}" _email="${2:-}" _policy="${3:-}"
+    local _enable="" _min="" _digits="" _nonal="" _useralias="" _alpha="" _upper=""
+    local _v="" _i=0 _ch="" _nd=0 _nn=0 _na=0 _nu=0 _len=0 _low="" _local=""
+    ADMIN_PW_REASON=""
+    [[ -n "${_pw}" ]] || { ADMIN_PW_REASON="Password is empty."; return 1; }
+    IFS='|' read -r _enable _min _digits _nonal _useralias _alpha _upper <<< "${_policy}"
+    case "${_enable}" in 0|1) ;; *) ADMIN_PW_REASON="Unrecognised password policy."; return 1 ;; esac
+    [[ "${_enable}" == "1" ]] || return 0
+    for _v in "${_min}" "${_digits}" "${_nonal}" "${_alpha}" "${_upper}"; do
+        [[ "${_v}" =~ ^[0-9]+$ ]] || { ADMIN_PW_REASON="Unrecognised password policy."; return 1; }
+    done
+    case "${_useralias}" in 0|1) ;; *) ADMIN_PW_REASON="Unrecognised password policy."; return 1 ;; esac
+    _len=${#_pw}
+    for (( _i = 0; _i < _len; _i++ )); do
+        _ch="${_pw:_i:1}"
+        if [[ "${_ch}" == [A-Za-z0-9] ]]; then
+            if [[ "${_ch}" == [A-Za-z] ]]; then
+                _na=$(( _na + 1 ))
+                [[ "${_ch}" == [A-Z] ]] && _nu=$(( _nu + 1 ))
+            fi
+            [[ "${_ch}" == [0-9] ]] && _nd=$(( _nd + 1 ))
+        else
+            _nn=$(( _nn + 1 ))
+        fi
+    done
+    if (( _len < _min )); then
+        ADMIN_PW_REASON="Password is too short: the IceWarp policy requires a minimum of ${_min} characters."
+        return 1
+    fi
+    if (( _nd < _digits )); then
+        ADMIN_PW_REASON="Password must contain at least ${_digits} numeric character(s)."
+        return 1
+    fi
+    if (( _nn < _nonal )); then
+        ADMIN_PW_REASON="Password must contain at least ${_nonal} non-alphanumeric character(s)."
+        return 1
+    fi
+    if (( _na < _alpha )); then
+        ADMIN_PW_REASON="Password must contain at least ${_alpha} letter(s)."
+        return 1
+    fi
+    if (( _nu < _upper )); then
+        ADMIN_PW_REASON="Password must contain at least ${_upper} uppercase letter(s)."
+        return 1
+    fi
+    if [[ "${_useralias}" == "1" ]]; then
+        _local="${_email%%@*}"
+        if [[ -n "${_local}" ]]; then
+            _low="${_local,,}"
+            if [[ "${_pw,,}" == *"${_low}"* ]]; then
+                ADMIN_PW_REASON="Password must not contain the username or alias."
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
+# _admin_redact <text> <secret> - replace any literal occurrence of the secret.
+_admin_redact() {
+    local _t="${1:-}" _s="${2:-}"
+    if [[ -n "${_s}" ]]; then
+        _t="${_t//"${_s}"/<redacted>}"
+    fi
+    printf '%s' "${_t}"
+}
+
+# _admin_read_policy <tool> - print enable|min|digits|nonalphanum|useralias|alpha|upper.
+# Fails (rc 1) when any property is missing, unreadable or not numeric.
+_admin_read_policy() {
+    local _tool="${1:-}" _out="" _rc=0 _line="" _key="" _val=""
+    local _enable="" _min="" _digits="" _nonal="" _useralias="" _alpha="" _upper="" _v=""
+    _out="$(iw_run_tool "${_tool}" get system c_accounts_policies_pass_enable c_accounts_policies_pass_minlength c_accounts_policies_pass_digits c_accounts_policies_pass_nonalphanum c_accounts_policies_pass_useralias c_accounts_policies_pass_alpha c_accounts_policies_pass_upperalpha 2>&1)" || _rc=$?
+    (( _rc == 0 )) || return 1
+    if printf '%s\n' "${_out}" | grep -qE 'not found|^Error|^Failed|save problem'; then return 1; fi
+    while IFS= read -r _line; do
+        _line="${_line%$'\r'}"
+        _key="${_line%%:*}"
+        _val="${_line#*:}"
+        _val="${_val// /}"
+        case "${_key}" in
+            c_accounts_policies_pass_enable)       _enable="${_val}" ;;
+            c_accounts_policies_pass_minlength)    _min="${_val}" ;;
+            c_accounts_policies_pass_digits)       _digits="${_val}" ;;
+            c_accounts_policies_pass_nonalphanum)  _nonal="${_val}" ;;
+            c_accounts_policies_pass_useralias)    _useralias="${_val}" ;;
+            c_accounts_policies_pass_alpha)        _alpha="${_val}" ;;
+            c_accounts_policies_pass_upperalpha)   _upper="${_val}" ;;
+        esac
+    done <<< "${_out}"
+    case "${_enable}" in 0|1) ;; *) return 1 ;; esac
+    for _v in "${_min}" "${_digits}" "${_nonal}" "${_alpha}" "${_upper}"; do
+        [[ "${_v}" =~ ^[0-9]+$ ]] || return 1
+    done
+    case "${_useralias}" in 0|1) ;; *) return 1 ;; esac
+    printf '%s|%s|%s|%s|%s|%s|%s' "${_enable}" "${_min}" "${_digits}" "${_nonal}" "${_useralias}" "${_alpha}" "${_upper}"
+    return 0
+}
+
+# _admin_list_admins <tool> - print one "email|u_admin|u_domainadmin|u_accountdisabled"
+# row per account that has u_admin=1 or u_domainadmin=1. Nothing printed means
+# "no administrator accounts", not a failure. rc 1 = could not read.
+_admin_list_admins() {
+    local _tool="${1:-}" _out="" _rc=0 _line="" _cur="" _ua="" _da="" _dis="" _v=""
+    _out="$(iw_run_tool "${_tool}" get account "*@*" u_admin u_domainadmin u_accountdisabled 2>&1)" || _rc=$?
+    if (( _rc != 0 )); then return 1; fi
+    if printf '%s\n' "${_out}" | grep -qE 'save problem|^Error|^Failed|Property [^ ]+ not found'; then return 1; fi
+    while IFS= read -r _line; do
+        _line="${_line%$'\r'}"
+        [[ -z "${_line}" ]] && continue
+        case "${_line}" in
+            u_admin:*|u_admin=*)
+                _v="${_line#*[:=]}"; _ua="${_v// /}" ;;
+            u_domainadmin:*|u_domainadmin=*)
+                _v="${_line#*[:=]}"; _da="${_v// /}" ;;
+            u_accountdisabled:*|u_accountdisabled=*)
+                _v="${_line#*[:=]}"; _dis="${_v// /}" ;;
+            *)
+                if [[ -n "${_cur}" ]] && { [[ "${_ua}" == "1" ]] || [[ "${_da}" == "1" ]]; }; then
+                    printf '%s|%s|%s|%s\n' "${_cur}" "${_ua:-0}" "${_da:-0}" "${_dis:-0}"
+                fi
+                _cur="${_line##* }"; _ua=""; _da=""; _dis="" ;;
+        esac
+    done <<< "${_out}"
+    if [[ -n "${_cur}" ]] && { [[ "${_ua}" == "1" ]] || [[ "${_da}" == "1" ]]; }; then
+        printf '%s|%s|%s|%s\n' "${_cur}" "${_ua:-0}" "${_da:-0}" "${_dis:-0}"
+    fi
+    return 0
+}
+
+# _admin_get_flags <tool> <email> - print u_admin|u_domainadmin|u_accountdisabled.
+# rc 0 = found, 3 = account not found, 1 = unreadable/invalid answer (fail closed).
+_admin_get_flags() {
+    local _tool="${1:-}" _email="${2:-}" _out="" _rc=0 _line="" _v=""
+    local _ua="" _da="" _dis=""
+    _out="$(iw_run_tool "${_tool}" get account "${_email}" u_admin u_domainadmin u_accountdisabled 2>&1)" || _rc=$?
+    if printf '%s\n' "${_out}" | grep -qE '^Account .* not found'; then return 3; fi
+    if (( _rc != 0 )); then return 1; fi
+    if printf '%s\n' "${_out}" | grep -qE 'save problem|^Error|^Failed|Property [^ ]+ not found'; then return 1; fi
+    while IFS= read -r _line; do
+        _line="${_line%$'\r'}"
+        case "${_line}" in
+            u_admin:*)             _v="${_line#u_admin:}"; _ua="${_v// /}" ;;
+            u_domainadmin:*)       _v="${_line#u_domainadmin:}"; _da="${_v// /}" ;;
+            u_accountdisabled:*)   _v="${_line#u_accountdisabled:}"; _dis="${_v// /}" ;;
+        esac
+    done <<< "${_out}"
+    [[ "${_ua}" =~ ^[01]$ && "${_da}" =~ ^[01]$ && "${_dis}" =~ ^[01]$ ]] || return 1
+    printf '%s|%s|%s' "${_ua}" "${_da}" "${_dis}"
+    return 0
+}
+
+# _admin_batch_write <tool> <command> - send ONE tool command through stdin.
+# Sets ADMIN_LAST_OUT and ADMIN_LAST_RC. rc 1 when tool.sh fails or reports an
+# error; the output is kept only for redacted failure reporting.
+_admin_batch_write() {
+    local _tool="${1:-}" _cmd="${2:-}" _out="" _rc=0
+    _out="$(printf '%s\n' "${_cmd}" | iw_run_tool "${_tool}" file batch 2>&1)" || _rc=$?
+    ADMIN_LAST_OUT="${_out}"
+    ADMIN_LAST_RC="${_rc}"
+    (( _rc == 0 )) || return 1
+    if printf '%s\n' "${_out}" | grep -qE 'save problem|^Account .* not found|^Error|^Failed|already exists'; then
+        return 1
+    fi
+    return 0
+}
+
+# prompt_secret <varname> [prompt] - hidden line input for passwords.
+# Keystrokes come from /dev/tty, one plain character per keypress; nothing is
+# echoed, added to LOG_BUFFER, logged or dbg()'d. Enter submits, Esc/cancel/
+# timeout/tty loss returns 1 with the variable empty.
+prompt_secret() {
+    set +x                         # never let a caller's xtrace print a keystroke value
+    local __v="${1:-}" _prompt="${2:-Password:}" _buf="" _key="" _rc=0 _done=0 _status=1
+    [[ -n "${__v}" ]] || return 1
+    printf -v "${__v}" '%s' ""
+    printf '\e[?1000l\e[?1006l' 2>/dev/null >/dev/tty
+    add_output_line ""
+    add_output_line "${_prompt}"
+    RENDER_NEEDED=1
+    render_frame 2>/dev/null || true
+    RENDER_NEEDED=0
+    if [[ ! -r /dev/tty ]]; then
+        printf '\e[?1000h\e[?1006h' 2>/dev/null >/dev/tty
+        return 1
+    fi
+    while (( _done == 0 )); do
+        _key=""
+        IFS= read -rsn1 -t 120 _key </dev/tty
+        _rc=$?
+        if (( _rc > 128 )); then _done=1; _buf=""; _status=1; continue; fi
+        if (( _rc != 0 )); then _done=1; _buf=""; _status=1; continue; fi
+        case "${_key}" in
+            "") _done=1; _status=0 ;;
+            $'\e') _done=1; _buf=""; _status=1 ;;
+            $'\x03') _done=1; _buf=""; _status=1 ;;
+            $'\x7f'|$'\x08') _buf="${_buf%?}" ;;
+            *) [[ "${_key}" == [[:print:]] ]] && _buf+="${_key}" ;;
+        esac
+    done
+    printf '\e[?1000h\e[?1006h' 2>/dev/null >/dev/tty
+    printf -v "${__v}" '%s' "${_buf}"
+    _buf=""
+    return "${_status}"
+}
+
+_adm_action_status() {
+    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _dis="" _role=""
+    local _sys=0 _dom=0 _disa=0
+    LOG_BUFFER=()
+    add_output_line "[INFO] === IceWarp Administrator Account Status ==="
+    if ! _tool="$(icewarp_tool)"; then
+        add_output_line "[FAIL] IceWarp tool.sh was not found; cannot read administrator accounts."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[INFO] IceWarp tool: ${_tool}"
+    if ! _rows="$(_admin_list_admins "${_tool}")"; then
+        add_output_line "[FAIL] Could not read administrator accounts via tool.sh - status unknown."
+        show_pane "Failed"
+        return 1
+    fi
+    if [[ -z "${_rows}" ]]; then
+        add_output_line "[INFO] No IceWarp system administrator account was found."
+        add_output_line "[INFO] No account was modified. Use option 3 to create a system administrator."
+        show_pane "Ready"
+        return 0
+    fi
+    while IFS='|' read -r _email _ua _da _dis; do
+        [[ -n "${_email}" ]] || continue
+        _role="$(_admin_kind_from_flags "${_ua}" "${_da}")"
+        add_output_line "[INFO] ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, u_accountdisabled=${_dis})"
+    done <<< "${_rows}"
+    # Second pass for counters (kept separate so the listing order is obvious).
+    while IFS='|' read -r _email _ua _da _dis; do
+        [[ -n "${_email}" ]] || continue
+        [[ "${_ua}" == "1" ]] && _sys=$(( _sys + 1 ))
+        if [[ "${_ua}" == "0" && "${_da}" == "1" ]]; then _dom=$(( _dom + 1 )); fi
+        [[ "${_dis}" == "1" ]] && _disa=$(( _disa + 1 ))
+    done <<< "${_rows}"
+    if [[ "${_sys}" == "0" ]]; then
+        add_output_line "[INFO] No IceWarp system administrator account was found."
+        add_output_line "[INFO] Domain administrators: ${_dom}; disabled administrators: ${_disa}."
+        add_output_line "[INFO] No account was modified. Use option 3 to create a system administrator."
+    elif [[ "${_sys}" == "1" ]]; then
+        add_output_line "[OK] 1 IceWarp system administrator account found. No account was modified."
+    else
+        add_output_line "[WARN] ${_sys} IceWarp system administrator accounts found."
+        add_output_line "[INFO] No account was modified. Use option 2 to choose one account explicitly."
+    fi
+    show_pane "Ready"
+    return 0
+}
+
+_adm_action_change() {
+    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _dis="" _role=""
+    local _sel="" _i=0 _n=0 _pre="" _after="" _grc=0 _policy="" _rc=0
+    local _enable="" _min="" _digits="" _nonal="" _useralias="" _alpha="" _upper=""
+    local _pw="" _pw2="" _cmd="" _safe_out="" _one=""
+    local -a _e=() _f=() _r=()
+    LOG_BUFFER=()
+    add_output_line "[INFO] === Change / Reset an Administrator Password ==="
+    if ! _tool="$(icewarp_tool)"; then
+        add_output_line "[FAIL] IceWarp tool.sh was not found; no password was changed."
+        show_pane "Failed"
+        return 1
+    fi
+    if ! _rows="$(_admin_list_admins "${_tool}")"; then
+        add_output_line "[FAIL] Could not read administrator accounts via tool.sh; no password was changed."
+        show_pane "Failed"
+        return 1
+    fi
+    if [[ -z "${_rows}" ]]; then
+        add_output_line "[FAIL] No IceWarp administrator account was found; use option 3 to create one."
+        show_pane "Failed"
+        return 1
+    fi
+    while IFS='|' read -r _email _ua _da _dis; do
+        [[ -n "${_email}" ]] || continue
+        _role="$(_admin_kind_from_flags "${_ua}" "${_da}")"
+        _e+=("${_email}"); _f+=("${_ua}|${_da}|${_dis}"); _r+=("${_role}")
+        _n=$(( _n + 1 ))
+        add_output_line "[INFO] ${_n}) ${_email} - $(_admin_kind_label "${_role}") (u_admin=${_ua}, u_domainadmin=${_da}, disabled=${_dis})"
+    done <<< "${_rows}"
+    if (( _n == 1 )); then
+        _email="${_e[0]}"
+        _pre="${_f[0]}"
+        _role="${_r[0]}"
+    else
+        add_output_line ""
+        add_output_line "[INFO] More than one administrator exists - you must choose one."
+        add_output_line "Select an administrator account (number or email):"
+        show_pane "Select administrator"
+        if ! prompt_input "Selection: " _sel; then
+            add_output_line "[INFO] Cancelled - nothing was changed."
+            show_pane "Cancelled"
+            return 2
+        fi
+        if [[ "${_sel}" =~ ^[0-9]+$ ]]; then
+            if (( _sel >= 1 && _sel <= _n )); then _email="${_e[$(( _sel - 1 ))]}"; fi
+        else
+            for (( _i = 0; _i < _n; _i++ )); do
+                if [[ "${_e[_i],,}" == "${_sel,,}" ]]; then _email="${_e[_i]}"; break; fi
+            done
+        fi
+        if [[ -z "${_email}" ]]; then
+            add_output_line "[FAIL] Invalid administrator selection - nothing was changed."
+            show_pane "Cancelled"
+            return 2
+        fi
+        for (( _i = 0; _i < _n; _i++ )); do
+            if [[ "${_e[_i]}" == "${_email}" ]]; then _pre="${_f[_i]}"; _role="${_r[_i]}"; break; fi
+        done
+    fi
+    add_output_line ""
+    show_pane "Confirm"
+    if ! tui_confirm "Change the password for ${_email} ($(_admin_kind_label "${_role}"))?"; then
+        add_output_line "[INFO] Cancelled - nothing was changed."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! _policy="$(_admin_read_policy "${_tool}")"; then
+        add_output_line "[FAIL] Could not read the IceWarp password policy; refusing to change the password."
+        show_pane "Failed"
+        return 1
+    fi
+    IFS='|' read -r _enable _min _digits _nonal _useralias _alpha _upper <<< "${_policy}"
+    if ! prompt_secret _pw "New password (hidden, then Enter; Esc cancels):"; then
+        add_output_line "[INFO] Cancelled - nothing was changed."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! prompt_secret _pw2 "Confirm new password (hidden, then Enter):"; then
+        _pw=""
+        add_output_line "[INFO] Cancelled - nothing was changed."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if [[ "${_pw}" != "${_pw2}" ]]; then
+        _pw=""; _pw2=""
+        add_output_line "[FAIL] The passwords do not match - nothing was changed."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! _admin_password_safe "${_pw}"; then
+        _pw=""; _pw2=""
+        add_output_line "[FAIL] The password contains a character (double quote, backslash or control character) that cannot be passed safely to IceWarp tool.sh - nothing was changed."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! _admin_password_validate "${_pw}" "${_email}" "${_policy}"; then
+        _pw=""; _pw2=""
+        add_output_line "[FAIL] Password does not meet the IceWarp password policy: ${ADMIN_PW_REASON}"
+        show_pane "Rejected"
+        return 2
+    fi
+    _cmd="set account ${_email} u_password \"${_pw}\""
+    ADMIN_LAST_OUT=""
+    ADMIN_LAST_RC=0
+    _admin_batch_write "${_tool}" "${_cmd}"
+    _rc=$?
+    if (( _rc != 0 )); then
+        _safe_out="$(_admin_redact "${ADMIN_LAST_OUT}" "${_pw}")"
+        _one="$(printf '%s' "${_safe_out}" | tr '\n' ' ')"
+        _pw=""; _pw2=""; _cmd=""
+        add_output_line "[FAIL] tool.sh could not update the password for ${_email} (rc=${ADMIN_LAST_RC})."
+        [[ -n "${_one}" ]] && add_output_line "[INFO] tool.sh said: ${_one}"
+        add_output_line "[FAIL] The password was not changed; the account's administrator flags were not modified."
+        show_pane "Failed"
+        return 1
+    fi
+    ADMIN_LAST_OUT=""
+    _after="$(_admin_get_flags "${_tool}" "${_email}")"
+    _grc=$?
+    _pw=""; _pw2=""; _cmd=""
+    if (( _grc != 0 )) || [[ "${_after}" != "${_pre}" ]]; then
+        add_output_line "[FAIL] Verification failed: the account could not be read back, or its administrator flags changed."
+        add_output_line "[WARN] The password write may have been applied. Check ${_email} in IceWarp Console before relying on it."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[OK] Password changed and verified for ${_email}. Administrator flags are unchanged."
+    add_output_line "[INFO] The new password was not displayed, logged or stored."
+    show_pane "Done"
+    return 0
+}
+
+_adm_action_create() {
+    local _tool="" _rows="" _line="" _email="" _ua="" _da="" _dis="" _names=""
+    local _sel="" _existing="" _erc=0 _local="" _pre="" _after="" _grc=0 _policy="" _rc=0
+    local _enable="" _min="" _digits="" _nonal="" _useralias="" _alpha="" _upper=""
+    local _pw="" _pw2="" _cmd="" _safe_out="" _one=""
+    local _has_sys=0
+    LOG_BUFFER=()
+    add_output_line "[INFO] === Create a System Administrator ==="
+    if ! _tool="$(icewarp_tool)"; then
+        add_output_line "[FAIL] IceWarp tool.sh was not found; no account was created."
+        show_pane "Failed"
+        return 1
+    fi
+    if ! _rows="$(_admin_list_admins "${_tool}")"; then
+        add_output_line "[FAIL] Could not read administrator accounts via tool.sh; no account was created."
+        show_pane "Failed"
+        return 1
+    fi
+    while IFS='|' read -r _email _ua _da _dis; do
+        [[ -n "${_email}" ]] || continue
+        if [[ "${_ua}" == "1" ]]; then
+            _has_sys=1
+            _names+="${_names:+, }${_email}"
+        fi
+    done <<< "${_rows}"
+    if (( _has_sys == 1 )); then
+        add_output_line "[FAIL] A system administrator already exists (${_names}). Refusing to create another account."
+        add_output_line "[INFO] No account was created or modified. Use option 2 to select an existing administrator."
+        show_pane "Refused"
+        return 1
+    fi
+    add_output_line "[INFO] No IceWarp system administrator account currently exists."
+    add_output_line ""
+    add_output_line "System administrator email address (must belong to an existing IceWarp domain):"
+    show_pane "Enter email"
+    if ! prompt_input "Email: " _email; then
+        add_output_line "[INFO] Cancelled - no account was created."
+        show_pane "Cancelled"
+        return 2
+    fi
+    _email="$(printf '%s' "${_email}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if ! _admin_account_valid "${_email}"; then
+        add_output_line "[FAIL] Invalid email address - no account was created."
+        show_pane "Cancelled"
+        return 2
+    fi
+    _existing="$(_admin_get_flags "${_tool}" "${_email}")"
+    _erc=$?
+    if (( _erc == 0 )); then
+        add_output_line "[FAIL] Account ${_email} already exists. Refusing to create it."
+        show_pane "Refused"
+        return 1
+    elif (( _erc != 3 )); then
+        add_output_line "[FAIL] Could not check whether ${_email} already exists; refusing to create it."
+        show_pane "Failed"
+        return 1
+    fi
+    _local="${_email%%@*}"
+    add_output_line ""
+    add_output_line "[INFO] This will create ${_email} as a system administrator (u_admin=1)."
+    show_pane "Confirm"
+    if ! tui_confirm "Create system administrator ${_email} with full administrator rights?"; then
+        add_output_line "[INFO] Cancelled - no account was created."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! _policy="$(_admin_read_policy "${_tool}")"; then
+        add_output_line "[FAIL] Could not read the IceWarp password policy; refusing to create the account."
+        show_pane "Failed"
+        return 1
+    fi
+    IFS='|' read -r _enable _min _digits _nonal _useralias _alpha _upper <<< "${_policy}"
+    if ! prompt_secret _pw "New password for ${_email} (hidden, then Enter; Esc cancels):"; then
+        add_output_line "[INFO] Cancelled - no account was created."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! prompt_secret _pw2 "Confirm new password (hidden, then Enter):"; then
+        _pw=""
+        add_output_line "[INFO] Cancelled - no account was created."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if [[ "${_pw}" != "${_pw2}" ]]; then
+        _pw=""; _pw2=""
+        add_output_line "[FAIL] The passwords do not match - no account was created."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! _admin_password_safe "${_pw}"; then
+        _pw=""; _pw2=""
+        add_output_line "[FAIL] The password contains a character (double quote, backslash or control character) that cannot be passed safely to IceWarp tool.sh - no account was created."
+        show_pane "Cancelled"
+        return 2
+    fi
+    if ! _admin_password_validate "${_pw}" "${_email}" "${_policy}"; then
+        _pw=""; _pw2=""
+        add_output_line "[FAIL] Password does not meet the IceWarp password policy: ${ADMIN_PW_REASON}"
+        show_pane "Rejected"
+        return 2
+    fi
+    _cmd="create account ${_email} u_name \"${_local}\" u_password \"${_pw}\" u_admin 1"
+    ADMIN_LAST_OUT=""
+    ADMIN_LAST_RC=0
+    _admin_batch_write "${_tool}" "${_cmd}"
+    _rc=$?
+    if (( _rc != 0 )); then
+        _safe_out="$(_admin_redact "${ADMIN_LAST_OUT}" "${_pw}")"
+        _one="$(printf '%s' "${_safe_out}" | tr '\n' ' ')"
+        _pw=""; _pw2=""; _cmd=""
+        add_output_line "[FAIL] tool.sh could not create ${_email} (rc=${ADMIN_LAST_RC})."
+        [[ -n "${_one}" ]] && add_output_line "[INFO] tool.sh said: ${_one}"
+        add_output_line "[FAIL] The account was not created."
+        show_pane "Failed"
+        return 1
+    fi
+    ADMIN_LAST_OUT=""
+    _after="$(_admin_get_flags "${_tool}" "${_email}")"
+    _grc=$?
+    _pw=""; _pw2=""; _cmd=""
+    if (( _grc != 0 )); then
+        add_output_line "[FAIL] Verification failed: ${_email} could not be read back after creation."
+        show_pane "Failed"
+        return 1
+    fi
+    IFS='|' read -r _ua _da _dis <<< "${_after}"
+    if [[ "${_ua}" != "1" || "${_dis}" != "0" ]]; then
+        add_output_line "[FAIL] Verification failed: ${_email} does not have the expected system-administrator state (u_admin=${_ua}, u_domainadmin=${_da}, disabled=${_dis})."
+        add_output_line "[WARN] Check the account in IceWarp Console; it may have been created without the expected rights."
+        show_pane "Failed"
+        return 1
+    fi
+    add_output_line "[OK] System administrator ${_email} created and verified (u_admin=1)."
+    add_output_line "[INFO] The password was not displayed, logged or stored."
+    show_pane "Done"
+    return 0
+}
+
+# action_manage_admin_account - menu item 18. One-shot submenu:
+#   1) status  2) change/reset existing admin password  3) create only if no
+#   system administrator exists  4) return to the main menu.
+# rc 0 = completed/cancelled/returned, 1 = failed/refused, 2 = cancelled or
+# validation failure. Never deletes, disables or demotes any account.
+action_manage_admin_account() {
+    local _choice="" _rc=0
+    # Password handling must never be traced, even if bootstrap was started with bash -x.
+    set +x
+    if ! _admin_is_root; then
+        LOG_BUFFER=()
+        add_output_line "[INFO] === Manage IceWarp Administrator Account ==="
+        add_output_line "[FAIL] This operation requires root (uid 0) privileges to manage IceWarp administrator accounts."
+        show_pane "Failed"
+        return 1
+    fi
+    LOG_BUFFER=()
+    add_output_line "[INFO] === Manage IceWarp Administrator Account ==="
+    add_output_line "1) Check administrator account status"
+    add_output_line "2) Change / reset an existing administrator password"
+    add_output_line "3) Create a system administrator if none exists"
+    add_output_line "4) Return to the main menu"
+    add_output_line "Select [1-4]:"
+    show_pane "Select 1-4"
+    _choice="$(read_one_key 120)"
+    case "${_choice}" in
+        1) _adm_action_status; _rc=$? ;;
+        2) _adm_action_change; _rc=$? ;;
+        3) _adm_action_create; _rc=$? ;;
+        4)
+            LOG_BUFFER=("[INFO] Return to the main menu.")
+            show_pane "Ready"
+            return 0
+            ;;
+        *)
+            LOG_BUFFER=("[INFO] Cancelled - return to the main menu.")
+            show_pane "Cancelled"
+            return 0
+            ;;
+    esac
+    return "${_rc}"
+}
+
+
+# ------------------------------------------------------------
 # run_with_mouse_off — wrap EVERY action execution.
 # Mouse reporting is disabled for the whole action so no escape sequence can
 # leak into a child process's stdin or the pane, then restored and the TUI is
@@ -13375,6 +14032,7 @@ activate() {
         csf_config)     run_with_mouse_off configure_csf ;;
         rpc_config)     run_with_mouse_off action_configure_rpc ;;
         antispam_cyren) run_with_mouse_off action_disable_antispam_live ;;
+        admin_account) run_with_mouse_off action_manage_admin_account ;;
         web_ports)      run_with_mouse_off action_web_ports ;;
         nginx_install)  run_with_mouse_off install_nginx ;;
         nginx_config)   run_with_mouse_off configure_nginx ;;

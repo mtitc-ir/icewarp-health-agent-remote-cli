@@ -7,6 +7,43 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Manage IceWarp Administrator Account (Bootstrap menu item 18).** A
+  root-only TUI submenu (check status / change or reset an existing
+  administrator password / create a system administrator only if none exists /
+  return to the main menu). The account model comes from the installed IceWarp
+  manual and API help on 14.3.0.16: `u_admin=1` is Administrator permissions
+  (system administrator), `u_domainadmin=1` is a domain administrator, and
+  `a_admintype` returns empty on this build so it is never used as a decision.
+  The write mechanism is the documented `tool create account ... u_name ...
+  u_password ... u_admin 1` and `tool set account <email> u_password ...`
+  through `tool.sh file batch` stdin; passwords never enter argv, the
+  environment, a file, the pane, logs or the debug trace. Passwords with a
+  double quote, backslash or control character are refused fail-closed. The
+  password policy is read live (`c_accounts_policies_pass_enable`,
+  `minlength`, `digits`, `nonalphanum`, `useralias`, `alpha`,
+  `upperalpha`) and an unreadable/unrecognised policy aborts before any write;
+  length, digit, letter, uppercase, required non-alphanumeric and
+  username-in-password rules are enforced. Change/reset lists administrators and
+  requires selection when multiple accounts exist, asks explicit confirmation,
+  writes only `u_password`, and verifies the account's flags are unchanged.
+  Creation refuses whenever any `u_admin=1` account or the same email already
+  exists, confirms explicitly, creates with `u_admin 1`, and verifies
+  `u_admin=1` and not disabled. No account is ever deleted, disabled, demoted
+  or otherwise modified; another administrator is never touched. Menu item 18
+  is inserted after item 17: item 17 (Anti-Spam Live / Cyren), items 4 and 5,
+  and Quit (0) are unchanged; Resource Overview moves to 19. Tests:
+  `tests/legacy/admin_account_test.sh` (116 assertions) covers menu wiring,
+  flag classification, email validation, every policy rule, root refusal,
+  status with one/multiple/no/disabled administrators, unreadable account DB,
+  selection and confirmation, change success/decline/mismatch/weak/unsafe/
+  unreadable policy, command failure, verification failure, creation success,
+  refusal when an administrator exists, duplicate, invalid email, weak
+  password, decline, command failure and verification failure, return-to-menu,
+  missing tool.sh, and that the canary password never appears in argv or output.
+  Mocks only on Git Bash; no live administrator password or administrator
+  account was changed. Live `/dev/tty` hidden input and real `tool.sh`
+  batch mode remain pending validation on Rocky Linux 9.
+
 - **Disable Anti-Spam Live / Remove Cyren (Bootstrap menu item 17).** A
   confirmation-based TUI step that acts only when the Cyren directory
   (`<IW_ROOT>/cyren`; `/opt/icewarp/cyren` in production) exists. An absent

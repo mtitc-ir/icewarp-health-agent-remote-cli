@@ -73,6 +73,7 @@ up with a half-configured proxy.
 | 15 | **Configure CSF** | Applies the IceWarp port set. Only 22/80/443 are public — the console shares 443 |
 | 16 | **RPC Access** | Sets the console DNS name and the trusted admin networks from the TUI, then reapplies Nginx |
 | 17 | **Disable Anti-Spam Live / Cyren** | Separate maintenance step, independent of the install order above (see below) |
+| 18 | **Manage IceWarp Administrator Account** | Root-only submenu to check administrators, change/reset an existing administrator password, or create a system administrator only when none exists (see below) |
 
 Item **17) Disable Anti-Spam Live / Cyren** asks for explicit confirmation
 before any change. If `/opt/icewarp/cyren` is already absent it reports that
@@ -89,6 +90,15 @@ Validated on K-IceWarp (Rocky Linux 9.9, IceWarp 14.3.0.16): after menu 17,
 a reboot and `icewarpd.sh --restart control`, `C_AS_Live_Enable` stayed `0`,
 `/opt/icewarp/cyren` did not reappear, no `ctasd`/`ctipd` process restarted,
 and Sophos Antivirus stayed active.
+
+Item **18) Manage IceWarp Administrator Account** opens a four-choice submenu:
+
+1. **Check administrator account status** — read-only listing of administrator accounts and their `u_admin`, `u_domainadmin` and disabled flags.
+2. **Change / reset an existing administrator password** — choose the account when more than one administrator exists, confirm explicitly, then enter a new password twice (hidden). Only `u_password` is written; the account's administrator flags are read back and must be unchanged.
+3. **Create a system administrator if none exists** — refuses if any system administrator (`u_admin=1`) or an account with the same email already exists. Otherwise asks for the email, explicit confirmation, new password and confirmation, creates the account with `u_admin 1`, and verifies the result.
+4. **Return to the main menu.**
+
+A **system administrator** is an account with `u_admin=1` (the installed IceWarp manual's "Administrator permissions" flag); `u_domainadmin=1` is shown as a domain administrator. `a_admintype` is exposed by the API help but is empty on the tested 14.3 build and is never used for a decision. Passwords are sent only through `tool.sh file batch` stdin — never on the command line, in environment variables, in a file, in the pane, in logs or in the debug trace. Passwords containing a double quote, backslash or control character are refused because no escaping rule for them has been verified for batch mode. The action requires root, reads the live `c_accounts_policies_pass_*` policy and fails closed if it is unreadable or unrecognised, validates length/digits/letters/uppercase/required symbols and rejects a password containing the username. It never deletes, disables or demotes an account and never touches another administrator. This feature was tested with mocked `tool.sh` only; no live account or administrator password was changed.
 
 Both **Install ModSecurity** and **Install Nginx** ask
 `Do you want to force a complete clean rebuild? (y/N)` when the component already
@@ -619,7 +629,7 @@ Upload these two files to your web server (e.g., `https://parsavan.com/support/i
 - `linux-agent.tar.gz` — the agent package
 - `bootstrap.sh` — the bootstrap script (this file)
 
-Ensure both are publicly accessible via HTTPS.
+Ensure both are publicly accessible via HTTPS. For a `bootstrap.sh`-only TUI change the agent package does not change: upload the new `bootstrap.sh`; `linux-agent.tar.gz` only needs re-uploading when `package.sh` output (agent files) changed.
 
 ### 3. Verify
 

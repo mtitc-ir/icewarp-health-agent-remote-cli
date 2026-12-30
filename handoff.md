@@ -482,3 +482,78 @@ existed, so `systemctl disable --now` was not called. Exit code 0.
 - Optional, separate change: make `tests/legacy/bundle_extract_test.sh`
   self-contained (generate its ZipCrypto fixture or skip with a reason when
   absent).
+
+## 9. Manage IceWarp Administrator Account — menu item 18 (2026-12-30)
+
+### Scope and menu placement
+
+- Added Bootstrap TUI item **18) Manage IceWarp Administrator Account**
+  (`MENU_ACTIONS[17]="admin_account"` → `run_with_mouse_off action_manage_admin_account`).
+- One-shot submenu:
+  1. Check administrator account status (read-only)
+  2. Change / reset an existing administrator password
+  3. Create a system administrator if none exists
+  4. Return to the main menu
+- Existing items **4** (Check Configuration), **5** (Apply Configuration),
+  **17** (Disable Anti-Spam Live / Cyren), and **0** (Quit) keep their
+  labels, numbers, and dispatch. **Resource Overview** moved from 18 to 19.
+
+### Account model and IceWarp mechanism (evidence on 14.3.0.16, Rocky 9.9)
+
+- **Account model:** the installed manual defines `u_admin` as
+  "Administrator permissions" and `u_domainadmin` as "Domain administrator
+  permissions". Although API help lists `a_admintype` (0 user, 1 domain
+  admin, 2 server admin), live `tool.sh get account ... a_admintype` returns
+  empty for every account and is never used. On K-IceWarp,
+  `admin@designhost.ir` has `u_admin=1`, `u_domainadmin=0`, and is the
+  domain's `d_adminemail`.
+- **Write mechanism:** `tool.sh file batch` reading commands from stdin:
+  - Change password: `set account <email> u_password "<pw>"` (does not
+    rewrite `u_admin`/`u_domainadmin`; flags are captured before and
+    verified unchanged after).
+  - Create system administrator (only when no `u_admin=1` account exists):
+    `create account <email> u_name "<localpart>" u_password "<pw>" u_admin 1`
+    (verified readable, `u_admin=1`, `u_accountdisabled=0`).
+- **Probe note:** to verify `create account` batch syntax on IceWarp 14.3, a
+  temporary probe account `auditprobe4@designhost.ir` (dummy password) was
+  created, read back (`u_admin=1`), and deleted immediately; confirmation
+  returned `Account auditprobe4@designhost.ir not found.` (rc 3). No real
+  administrator account, administrator password, IceWarp setting, database,
+  or service was modified, and no deployment was performed.
+
+### Security guarantees and limitations
+
+- Requires root (`EUID` / `id -u` == 0); no environment bypass exists.
+- `prompt_secret()` reads from `/dev/tty` with `read -rsn1`, echoes
+  nothing, clears its local buffer, and runs under `set +x` (as does
+  `action_manage_admin_account()`).
+- Passwords are sent only over batch stdin — never on argv, in environment
+  variables, in temp files, in `LOG_BUFFER`, in logs, or in debug traces.
+- Tool error output is redacted via `_admin_redact()` before display.
+- **Limitations:** double quotes, backslashes, and control/non-printable
+  characters are refused fail-closed because batch-mode escaping for them is
+  not verified; `c_accounts_policies_pass_useralias=1` checks only the email
+  local part (not secondary aliases); live `/dev/tty` hidden input and the
+  interactive TUI flow on Rocky Linux 9 have not yet been executed.
+
+### Test results (Windows Git Bash)
+
+- `bash -n bootstrap.sh` → pass
+- `bash -n tests/legacy/admin_account_test.sh` → pass
+- `./tests/legacy/admin_account_test.sh` → **116 passed, 0 failed, 0 skipped**
+  (mocked `tool.sh`, root check seam, menu wiring, flag mapping, email and
+  policy checks, status/change/create/duplicate/mismatch/weak/unsafe/policy-fail/
+  command-fail/verify-fail/canary-no-leak cases).
+- `./tests/run.sh` → **SUITES: 26 passed, 1 failed**;
+  **TESTS: 915 passed, 6 failed, 8 skipped**.
+  - Pre-existing unrelated failure: `legacy/bundle_extract_test.sh` (rc=6,
+    missing untracked fixture `enc.zip`).
+  - Environmental skips (8): 7 in `firewall/flock_linux_test.sh` (no
+    util-linux `flock` on Git Bash) and 1 in
+    `firewall/rollback_coordination_test.sh` (read-only directory permissions
+    on Windows mount).
+
+### Upload note
+
+- Only `bootstrap.sh` changed at runtime; `linux-agent.tar.gz` does not
+  need rebuilding or re-uploading.
